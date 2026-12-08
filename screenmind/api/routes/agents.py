@@ -14,6 +14,14 @@ from screenmind.api.dependencies import db
 router = APIRouter(prefix="/api/agents", tags=["agents"])
 
 
+def _agent_path(base, name: str, ext: str = ""):
+    """Return base/name+ext, rejecting names that escape base (e.g. '..')."""
+    path = base / f"{name}{ext}"
+    if not path.resolve().is_relative_to(base.resolve()) or path.resolve() == base.resolve():
+        raise HTTPException(status_code=400, detail="Invalid agent name")
+    return path
+
+
 @router.get("")
 async def list_agents():
     """List all installed agents with metadata."""
@@ -107,7 +115,7 @@ async def toggle_agent(name: str, request: Request):
     agents_dir = get_agents_dir()
 
     for ext in [".md", ".py"]:
-        filepath = agents_dir / f"{name}{ext}"
+        filepath = _agent_path(agents_dir, name, ext)
         if filepath.exists():
             content = filepath.read_text(encoding="utf-8")
             content = re.sub(
@@ -160,7 +168,7 @@ async def delete_agent(name: str):
     from screenmind.engine.agent_runner import get_agents_dir
     agents_dir = get_agents_dir()
     for ext in [".md", ".py"]:
-        filepath = agents_dir / f"{name}{ext}"
+        filepath = _agent_path(agents_dir, name, ext)
         if filepath.exists():
             filepath.unlink()
             return {"ok": True, "deleted": name}
@@ -177,7 +185,7 @@ async def agent_log():
 @router.get("/{name}/outputs")
 async def get_agent_outputs(name: str):
     """Return saved output files for an agent."""
-    out_dir = settings.data_path / "agents" / "output" / name
+    out_dir = _agent_path(settings.data_path / "agents" / "output", name)
     if not out_dir.exists():
         return {"outputs": []}
     files = sorted(out_dir.glob("*.md"), reverse=True)[:20]
@@ -212,7 +220,7 @@ async def create_agent(request: Request):
         raise HTTPException(status_code=403, detail="Python agent creation requires X-Confirm: true header")
 
     if agent_type == "python":
-        filepath = agents_dir / f"{name}.py"
+        filepath = _agent_path(agents_dir, name, ".py")
         content = f'''"""
 name: {name}
 schedule: every 1h
@@ -229,7 +237,7 @@ def run(context):
     return f"Processed {{len(activities)}} activities"
 '''
     else:
-        filepath = agents_dir / f"{name}.md"
+        filepath = _agent_path(agents_dir, name, ".md")
         content = f"""---
 name: {name}
 schedule: every 6h
@@ -253,7 +261,7 @@ async def get_agent_content(name: str):
     from screenmind.engine.agent_runner import get_agents_dir
     agents_dir = get_agents_dir()
     for ext in [".md", ".py"]:
-        filepath = agents_dir / f"{name}{ext}"
+        filepath = _agent_path(agents_dir, name, ext)
         if filepath.exists():
             return {"ok": True, "name": name, "type": "python" if ext == ".py" else "markdown", "content": filepath.read_text(encoding="utf-8")}
     return {"ok": False, "error": "Agent not found"}
@@ -269,7 +277,7 @@ async def update_agent_content(name: str, request: Request):
     content = body.get("content", "")
     agents_dir = get_agents_dir()
     for ext in [".md", ".py"]:
-        filepath = agents_dir / f"{name}{ext}"
+        filepath = _agent_path(agents_dir, name, ext)
         if filepath.exists():
             # Python files require explicit confirmation header
             if ext == ".py" and request.headers.get("X-Confirm") != "true":
@@ -285,7 +293,7 @@ async def open_agent_in_editor(name: str):
     from screenmind.engine.agent_runner import get_agents_dir
     agents_dir = get_agents_dir()
     for ext in [".md", ".py"]:
-        filepath = agents_dir / f"{name}{ext}"
+        filepath = _agent_path(agents_dir, name, ext)
         if filepath.exists():
             try:
                 if sys.platform == "win32":

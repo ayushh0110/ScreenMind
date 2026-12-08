@@ -273,3 +273,29 @@ async def test_python_plugin_approval_flow(client, tmp_path, monkeypatch):
 
     agents = (await client.get("/api/agents")).json()["agents"]
     assert agents[0]["needs_approval"] is False
+
+
+@pytest.mark.asyncio
+async def test_agent_create_rejects_path_traversal(client, tmp_path, monkeypatch):
+    """Agent names must not escape the agents directory."""
+    from screenmind.engine import agent_runner
+    agents_dir = tmp_path / "agents"
+    agents_dir.mkdir()
+    monkeypatch.setattr(agent_runner, "get_agents_dir", lambda: agents_dir)
+
+    resp = await client.post("/api/agents/create", json={"name": "../escaped"})
+    assert resp.status_code == 400
+    assert not (tmp_path / "escaped.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_setup_complete_cannot_replace_existing_pin(client, tmp_path, monkeypatch):
+    """Once a PIN is set, /api/auth/setup-complete must not overwrite it."""
+    from screenmind.config import settings
+    from screenmind.api.routes.auth import _hash_pin, _verify_pin
+    monkeypatch.setattr(settings, "data_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "dashboard_pin_hash", _hash_pin("9999"))
+
+    resp = await client.post("/api/auth/setup-complete", json={"pin": "1111"})
+    assert resp.status_code in (401, 403)
+    assert _verify_pin("9999", settings.dashboard_pin_hash)

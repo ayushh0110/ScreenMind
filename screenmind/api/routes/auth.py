@@ -56,6 +56,9 @@ async def auth_status(request: Request):
 @router.post("/setup-complete")
 async def mark_setup_complete(request: Request):
     """Mark first-run setup as complete (called after welcome screen)."""
+    # Open path: once a PIN exists it must only change via /set-pin
+    if settings.dashboard_pin_hash:
+        return JSONResponse({"ok": False, "error": "PIN already set"}, status_code=403)
     body = await request.json()
     pin = body.get("pin", "")
     updates = {"setup_complete": True}
