@@ -56,11 +56,13 @@ async def auth_status(request: Request):
 @router.post("/setup-complete")
 async def mark_setup_complete(request: Request):
     """Mark first-run setup as complete (called after welcome screen)."""
-    # Open path: once a PIN exists it must only change via /set-pin
-    if settings.dashboard_pin_hash:
-        return JSONResponse({"ok": False, "error": "PIN already set"}, status_code=403)
     body = await request.json()
     pin = body.get("pin", "")
+    # Open path: without a valid session an existing PIN must not be replaced,
+    # but marking setup complete (Skip) is still allowed
+    if pin and settings.dashboard_pin_hash and not verify_session(
+            request.cookies.get("screenmind_session")):
+        return JSONResponse({"ok": False, "error": "PIN already set"}, status_code=403)
     updates = {"setup_complete": True}
     if pin:
         updates["dashboard_pin_hash"] = _hash_pin(pin)

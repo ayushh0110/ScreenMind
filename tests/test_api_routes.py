@@ -299,3 +299,38 @@ async def test_setup_complete_cannot_replace_existing_pin(client, tmp_path, monk
     resp = await client.post("/api/auth/setup-complete", json={"pin": "1111"})
     assert resp.status_code in (401, 403)
     assert _verify_pin("9999", settings.dashboard_pin_hash)
+
+
+@pytest.mark.asyncio
+async def test_setup_complete_skip_with_existing_pin(client, tmp_path, monkeypatch):
+    """A PIN from .env must not block the welcome Skip from clearing first_run."""
+    from screenmind.config import settings
+    from screenmind.api.routes.auth import _hash_pin, _verify_pin
+    monkeypatch.setattr(settings, "data_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "setup_complete", False)
+    monkeypatch.setattr(settings, "dashboard_pin_hash", _hash_pin("9999"))
+
+    resp = await client.post("/api/auth/setup-complete", json={"pin": ""})
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    status = await client.get("/api/auth/status")
+    assert status.json()["first_run"] is False
+    assert _verify_pin("9999", settings.dashboard_pin_hash)
+
+
+@pytest.mark.asyncio
+async def test_setup_complete_with_session_can_set_pin(client, tmp_path, monkeypatch):
+    """An authenticated caller can finish setup and set a new PIN."""
+    from screenmind.config import settings
+    from screenmind.api.routes.auth import _hash_pin, _verify_pin
+    monkeypatch.setattr(settings, "data_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "setup_complete", False)
+    monkeypatch.setattr(settings, "dashboard_pin_hash", _hash_pin("9999"))
+    client.cookies.set("screenmind_session", deps.create_session())
+
+    resp = await client.post("/api/auth/setup-complete", json={"pin": "1111"})
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert _verify_pin("1111", settings.dashboard_pin_hash)
+    status = await client.get("/api/auth/status")
+    assert status.json()["first_run"] is False
