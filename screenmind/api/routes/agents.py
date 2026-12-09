@@ -7,11 +7,31 @@ import subprocess
 import sys
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from screenmind.config import settings
 from screenmind.api.dependencies import db
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
+
+# Names a new agent may have. It becomes the file name and is written into
+# the generated template, so no path separators, quotes or line breaks. It
+# starts with a letter or digit (files starting with "_" aren't loaded as
+# agents) and doesn't end with "." (Windows drops trailing dots).
+_AGENT_NAME_RE = re.compile(r"[^\W_][\w.-]{0,63}(?<!\.)")
+# Device names Windows can't use as file names, even with an extension
+_WINDOWS_RESERVED_NAMES = {"con", "prn", "aux", "nul",
+                           *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+
+
+def _invalid_agent_name(name) -> str | None:
+    """Why name can't be used for a new agent, or None if it can."""
+    if not isinstance(name, str) or not _AGENT_NAME_RE.fullmatch(name):
+        return ("Agent names can only use letters, numbers, '.', '-' and '_', "
+                "and must start with a letter or number")
+    if name.split(".")[0] in _WINDOWS_RESERVED_NAMES:
+        return f"'{name}' is a reserved name on Windows"
+    return None
 
 
 def _agent_path(base, name: str, ext: str = ""):
@@ -211,7 +231,14 @@ async def create_agent(request: Request):
     """
     from screenmind.engine.agent_runner import get_agents_dir
     body = await request.json()
-    name = body.get("name", "my-agent").strip().lower().replace(" ", "-")
+    name = body.get("name")
+    if name is None or name == "":
+        name = "my-agent"
+    if isinstance(name, str):
+        name = name.strip().lower().replace(" ", "-")
+    error = _invalid_agent_name(name)  # Also refuses names that aren't text
+    if error:
+        return JSONResponse({"ok": False, "error": error}, status_code=400)
     agent_type = body.get("type", "markdown")
     agents_dir = get_agents_dir()
 

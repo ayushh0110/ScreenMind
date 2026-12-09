@@ -40,29 +40,42 @@ async def auth_status(request: Request):
     has_pin = bool(settings.dashboard_pin_hash)
     token = request.cookies.get("screenmind_session")
     authenticated = verify_session(token) if has_pin else True
-    # First-run detection: setup_complete flag in settings.json
-    # If settings.json exists with any data, user already ran setup (even without the flag)
+    return {"has_pin": has_pin, "authenticated": authenticated, "first_run": not _setup_done()}
+
+
+def _setup_done() -> bool:
+    """First-run detection: setup_complete flag in settings.json.
+    If settings.json exists with any data, user already ran setup (even without the flag)."""
     import json
-    setup_complete = False
     try:
         if settings.settings_json_path.exists():
             data = json.loads(settings.settings_json_path.read_text(encoding="utf-8"))
-            setup_complete = data.get("setup_complete", bool(data))
+            return bool(data.get("setup_complete", bool(data)))
     except Exception:
         pass
-    return {"has_pin": has_pin, "authenticated": authenticated, "first_run": not setup_complete}
+    return False
 
 
 @router.post("/setup-complete")
 async def mark_setup_complete(request: Request):
     """Mark first-run setup as complete (called after welcome screen)."""
     body = await request.json()
-    pin = body.get("pin", "")
+    pin = body.get("pin")
+    if pin is None:
+        pin = ""  # Skip
+    elif isinstance(pin, int) and not isinstance(pin, bool):
+        pin = str(pin)  # A PIN sent as a number is still a PIN
+    elif not isinstance(pin, str):
+        return JSONResponse({"ok": False, "error": "PIN must be text"}, status_code=400)
     # Open path: without a valid session an existing PIN must not be replaced,
     # but marking setup complete (Skip) is still allowed
     if pin and settings.dashboard_pin_hash and not verify_session(
             request.cookies.get("screenmind_session")):
         return JSONResponse({"ok": False, "error": "PIN already set"}, status_code=403)
+    if not pin and _setup_done():
+        # Skip again (e.g. a second tab): nothing to change, so don't rewrite
+        # settings.json from this unauthenticated route
+        return JSONResponse({"ok": True, "pin_set": False})
     updates = {"setup_complete": True}
     if pin:
         updates["dashboard_pin_hash"] = _hash_pin(pin)

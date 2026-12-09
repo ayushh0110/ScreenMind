@@ -96,6 +96,7 @@ window.completeSetup = async function(withPin) {
       return;
     }
   }
+  document.getElementById('setup-error').textContent = '';
   try {
     var r = await fetch('/api/auth/setup-complete', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -105,20 +106,33 @@ window.completeSetup = async function(withPin) {
     if (data.ok) {
       _dashboardLocked = false;
       document.getElementById('welcome-screen').style.display = 'none';
-      document.getElementById('app').style.display = '';
-      _initApp();
+      // A PIN set before first run (e.g. in .env) still has to be entered:
+      // _checkAuth() shows the lock screen for it. The app is shown only
+      // after that, so it doesn't flash up first.
+      await _checkAuth();
+      if (!_dashboardLocked) {
+        document.getElementById('app').style.display = '';
+        _initApp();
+      }
+    } else if (r.status === 403) {
+      // A PIN already exists; only Settings can change it
+      document.getElementById('setup-error').textContent =
+        'A PIN is already set. Choose Skip, then unlock with that PIN.';
+    } else {
+      document.getElementById('setup-error').textContent = data.error || 'Setup failed. Please try again.';
     }
   } catch(e) {
-    _dashboardLocked = false;
-    document.getElementById('welcome-screen').style.display = 'none';
-    document.getElementById('app').style.display = '';
-    _initApp();
+    // Server error or unreachable: stay here instead of opening a
+    // dashboard that may still be locked
+    document.getElementById('setup-error').textContent = 'Could not finish setup. Please try again.';
   }
 };
 
 // Global keyboard guard — when locked, only allow typing in PIN input
 document.addEventListener('keydown', function(e) {
-  if (!_dashboardLocked) return;
+  // Lock screen only: the welcome screen's own PIN field takes typing and
+  // Enter itself (_dashboardLocked is also true while it is open)
+  if (!_dashboardLocked || document.getElementById('lock-screen').style.display !== 'flex') return;
   var pinInput = document.getElementById('pin-input');
   // Allow Enter to submit from anywhere on the lock screen
   if (e.key === 'Enter') {

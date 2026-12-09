@@ -334,3 +334,102 @@ async def test_setup_complete_with_session_can_set_pin(client, tmp_path, monkeyp
     assert _verify_pin("1111", settings.dashboard_pin_hash)
     status = await client.get("/api/auth/status")
     assert status.json()["first_run"] is False
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ['q", __import__("os").getcwd()) #', "a\nschedule: every 1m",
+                                  "sub/agent", "C:evil", "..", "-",
+                                  "_hidden",          # Files starting with "_" aren't loaded as agents
+                                  "foo.",             # Windows drops trailing dots
+                                  "con", "NUL", "com1", "lpt9.notes",  # Windows device names
+                                  "x" * 65, 0, ["a"]])
+async def test_agent_create_rejects_unsafe_names(client, tmp_path, monkeypatch, name):
+    """The name becomes the file name and goes into the generated template."""
+    from screenmind.engine import agent_runner
+    agents_dir = tmp_path / "agents"
+    agents_dir.mkdir()
+    monkeypatch.setattr(agent_runner, "get_agents_dir", lambda: agents_dir)
+
+    resp = await client.post("/api/agents/create", json={"name": name, "type": "python"},
+                             headers={"X-Confirm": "true"})
+    assert resp.status_code == 400
+    assert resp.json()["ok"] is False and resp.json()["error"]
+    assert list(tmp_path.rglob("*.py")) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, stem", [("Daily Standup", "daily-standup"), ("notes_v2.1", "notes_v2.1"),
+                                        ("résumé", "résumé")])
+async def test_agent_create_accepts_ordinary_names(client, tmp_path, monkeypatch, name, stem):
+    from screenmind.engine import agent_runner
+    agents_dir = tmp_path / "agents"
+    agents_dir.mkdir()
+    monkeypatch.setattr(agent_runner, "get_agents_dir", lambda: agents_dir)
+
+    resp = await client.post("/api/agents/create", json={"name": name})
+    assert resp.json()["ok"] is True
+    assert (agents_dir / f"{stem}.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_setup_complete_accepts_numeric_pin(client, tmp_path, monkeypatch):
+    """A PIN sent as a JSON number used to crash the route (500)."""
+    from screenmind.config import settings
+    from screenmind.api.routes.auth import _verify_pin
+    monkeypatch.setattr(settings, "data_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "dashboard_pin_hash", "")
+
+    resp = await client.post("/api/auth/setup-complete", json={"pin": 1234})
+    assert resp.status_code == 200 and resp.json()["pin_set"] is True
+    assert _verify_pin("1234", settings.dashboard_pin_hash)
+    # And with a PIN now set, a numeric PIN can't replace it without a session
+    client.cookies.clear()
+    resp = await client.post("/api/auth/setup-complete", json={"pin": 9999})
+    assert resp.status_code == 403
+    assert _verify_pin("1234", settings.dashboard_pin_hash)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pin", [True, False, [1234], {"pin": "1234"}, 12.5])
+async def test_setup_complete_refuses_pins_that_are_not_text(client, tmp_path, monkeypatch, pin):
+    """{"pin": true} used to set the PIN "True"; {"pin": false} counted as Skip."""
+    from screenmind.config import settings
+    monkeypatch.setattr(settings, "data_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "dashboard_pin_hash", "")
+
+    resp = await client.post("/api/auth/setup-complete", json={"pin": pin})
+    assert resp.status_code == 400
+    assert settings.dashboard_pin_hash == ""
+    assert not settings.settings_json_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_setup_complete_pin_zero_is_a_pin(client, tmp_path, monkeypatch):
+    from screenmind.config import settings
+    from screenmind.api.routes.auth import _verify_pin
+    monkeypatch.setattr(settings, "data_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "dashboard_pin_hash", "")
+
+    resp = await client.post("/api/auth/setup-complete", json={"pin": 0})
+    assert resp.json()["pin_set"] is True
+    assert _verify_pin("0", settings.dashboard_pin_hash)
+
+
+@pytest.mark.asyncio
+async def test_setup_complete_skip_after_setup_writes_nothing(client, tmp_path, monkeypatch):
+    """The route is open; once setup is done a repeated Skip must not rewrite settings.json."""
+    from screenmind.config import settings
+    monkeypatch.setattr(settings, "data_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "setup_complete", False)
+    monkeypatch.setattr(settings, "dashboard_pin_hash", "")
+
+    assert (await client.post("/api/auth/setup-complete", json={"pin": ""})).json()["ok"] is True
+    path = settings.settings_json_path
+    assert path.exists()
+    path.write_text('{"setup_complete": true, "marker": 1}', encoding="utf-8")
+
+    resp = await client.post("/api/auth/setup-complete", json={})
+    assert resp.status_code == 200 and resp.json() == {"ok": True, "pin_set": False}
+    assert path.read_text(encoding="utf-8") == '{"setup_complete": true, "marker": 1}'
+    assert (await client.get("/api/auth/status")).json()["first_run"] is False
