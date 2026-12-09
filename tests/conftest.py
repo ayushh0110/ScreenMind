@@ -106,5 +106,6 @@ async def client(app):
     """Create a test HTTP client."""
     from httpx import AsyncClient, ASGITransport
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as c:
+    # A host the request guard accepts (it refuses unknown host names)
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1:7777") as c:
         yield c

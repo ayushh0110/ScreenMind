@@ -474,6 +474,10 @@ User query: "debugging auth"
 │    • HttpOnly session cookie, configurable timeout      │
 │    • Middleware blocks the API without a session        │
 │      (SDK/MCP endpoints are allowed from localhost)     │
+│    • Requests from other websites are refused:          │
+│      Host must be localhost, an IP address or in        │
+│      ALLOWED_HOSTS (DNS rebinding); writes need the     │
+│      dashboard's own Origin and a JSON body (CSRF)      │
 │                                                         │
 │  Data Retention:                                        │
 │    • On startup, deletes activities, screenshots, memo  │

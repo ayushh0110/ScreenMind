@@ -345,6 +345,12 @@ class Settings(BaseSettings):
     # ── Server ───────────────────────────────────────────────────────────
     api_host: str = Field(default="127.0.0.1", description="API bind host")
     api_port: int = Field(default=7777, description="API bind port")
+    allowed_hosts: str = Field(
+        default="",
+        description="Extra host names the dashboard can be opened by, comma-separated "
+                    "(e.g. a LAN or Tailscale name when api_host is 0.0.0.0). localhost and "
+                    "IP addresses always work; other names are refused (DNS rebinding).",
+    )
 
     # ── Internal State ────────────────────────────────────────────────────
     setup_complete: bool = Field(default=False, description="Whether first-run setup is complete")
@@ -396,6 +402,11 @@ class Settings(BaseSettings):
         if not self.blocked_apps:
             return []
         return [a.strip().lower() for a in self.blocked_apps.split(",") if a.strip()]
+
+    @property
+    def allowed_hosts_list(self) -> List[str]:
+        """Parsed extra host names (lowercase) the API answers to."""
+        return [h.strip().lower() for h in self.allowed_hosts.split(",") if h.strip()]
 
     @property
     def heavy_apps_list(self) -> List[str]:

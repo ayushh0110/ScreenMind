@@ -22,7 +22,7 @@ def client():
     # Bypass PIN lock middleware — tests shouldn't need auth
     with patch("screenmind.api.server.settings") as mock_settings:
         mock_settings.dashboard_pin_hash = None
-        yield TestClient(app)
+        yield TestClient(app, base_url="http://127.0.0.1:7777")  # A host the request guard accepts
 
 
 def test_root_returns_html(client):

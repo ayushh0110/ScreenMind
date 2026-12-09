@@ -80,6 +80,7 @@
 - **Sensitive Data Filter** — Auto-redacts credit cards, SSNs, API keys, passwords before storage.
 - **Encryption at Rest** — AES encryption for screenshots (Fernet, key in the OS keyring).
 - **Dashboard PIN Lock** — Salted PBKDF2 PIN, session-based auth with configurable auto-lock timeout.
+- **Cross-Site Protection** — The local API refuses requests other websites make through your browser (Origin and Host checks, JSON-only writes), so a page you visit can't change settings or read your timeline.
 - **Incognito Mode** — One click: no captures, no bookmarks, no meeting recording.
 - **Data Retention** — Screenshots, recordings and history older than N days (default 7) are deleted automatically.
 
@@ -485,6 +486,8 @@ Claude Code, Cursor and VS Code setup: see [**MCP_SETUP.md**](MCP_SETUP.md).
 
 Full Swagger docs at `http://127.0.0.1:7777/docs`
 
+Requests with a body must send JSON (`Content-Type: application/json`). The API only answers to `localhost`, IP addresses and names in `ALLOWED_HOSTS`, and refuses writes that other websites send through your browser; scripts, the MCP server and the agent SDK work as before.
+
 ### Key Endpoints
 
 | Method | Endpoint | Description |
@@ -662,6 +665,7 @@ ScreenMind/
 │   │
 │   ├── api/                      # REST API + dashboard
 │   │   ├── server.py             # FastAPI app + PIN middleware
+│   │   ├── request_guard.py      # Refuses cross-site requests (CSRF, DNS rebinding)
 │   │   ├── dependencies.py       # Shared state for routes
 │   │   ├── serializers.py        # Response shaping for the dashboard
 │   │   ├── routes/               # 16 route modules

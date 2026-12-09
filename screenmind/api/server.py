@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from screenmind.api.request_guard import RequestGuardMiddleware
 from screenmind.config import settings
 from screenmind.engine.embedder import Embedder
 from screenmind.storage.database import Database
@@ -63,6 +64,9 @@ def create_app(database: Database, capture_worker=None, analysis_worker=None, em
 
     # Add auth middleware
     app.add_middleware(AuthMiddleware)
+    # Added last, so it runs first: requests from other websites (CSRF, DNS
+    # rebinding) are refused before anything else sees them
+    app.add_middleware(RequestGuardMiddleware)
 
     # Use provided embedder or create one
     if embedder is None:
