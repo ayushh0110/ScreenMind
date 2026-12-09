@@ -140,7 +140,7 @@ New screenshot → compute pHash → compare with cache[(app, title)]
 
 The cache is an LRU of 30 entries keyed by `(app_name, window_title[:100])`. Bookmarked captures always get a full analysis.
 
-Captures older than 3 minutes when they reach the front of the queue are marked `skipped`; when the queue is idle, skipped, pending and failed captures from today are re-analyzed one at a time (backfill).
+Captures older than 3 minutes when they reach the front of the queue are marked `skipped`; when the queue is idle, skipped, pending and failed captures from today are re-analyzed one at a time (backfill). After a failed backfill the next one waits 30s, doubling up to 10 min and reset by a success. A capture that fails 3 times while llama-server is reachable is left alone until restart (the next capture's backfill doesn't wait for it); failures while the server is down don't count.
 
 ### 3.3 Gemma 4 — Three Analysis Modes
 
@@ -327,10 +327,13 @@ See [docs/BUILD_YOUR_OWN_AGENT.md](docs/BUILD_YOUR_OWN_AGENT.md).
               │    User sends chat message
               │         │
               │         ▼
+              │    user_priority() held for the whole answer
+              │         │  (new analysis requests wait to start)
+              │         ▼
               │    cancel_current_inference()
               │         │
-              │         ├── Set _cancel_event flag
-              │         └── Close httpx.Client → llama-server frees the slot
+              │         └── Close the httpx.Client of in-flight
+              │             cancellable requests → llama-server frees the slot
               │
               ▼
          InferenceCancelled raised
@@ -338,6 +341,10 @@ See [docs/BUILD_YOUR_OWN_AGENT.md](docs/BUILD_YOUR_OWN_AGENT.md).
               └── Re-queue at FRONT of the priority deque
                   (processed before new queue items)
 ```
+
+Only screenshot analysis is sent as cancellable. Meeting and voice memo transcription, summaries, agents and chat itself are never cancelled — they finish first and chat queues behind them. Cancellation is tracked per request, so a cancel can't leak into a later request.
+
+Inference errors reach the analysis worker, which is the only place they are retried: connection problems and server errors get up to 3 attempts with a delay, then the capture is marked `failed` (backfill picks it up later, one attempt per pass). Requests llama-server rejects (4xx, e.g. too large for the context) aren't retried. Unparseable model output is asked for once more, then becomes a fallback record.
 
 Every request is sent with `cache_prompt: true`, so llama-server reuses the cached prefix shared between requests (system prompts, analysis instructions) instead of re-processing it.
 
@@ -437,13 +444,15 @@ User query: "debugging auth"
 │                    Privacy Pipeline                       │
 │                                                         │
 │  Capture Time:                                          │
-│    • App blocklist (skipped entirely)                   │
+│    • App blocklist (skipped entirely, bookmarks too)    │
 │    • Heavy-app auto-pause (games, video editors)        │
 │    • Incognito: no captures, no bookmark captures,      │
 │      no meeting detection or recording                  │
 │                                                         │
 │  Before AI + Storage:                                   │
 │    • Sensitive data filter (regex-based redaction)      │
+│      on OCR text and boxes, layout text and Gemma's     │
+│      text output                                        │
 │      - Credit cards (Luhn-validated) → [REDACTED:card]  │
 │      - SSNs → [REDACTED:ssn]                            │
 │      - API keys: OpenAI, Anthropic, Stripe, GitHub,     │

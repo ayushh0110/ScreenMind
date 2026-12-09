@@ -433,3 +433,137 @@ async def test_setup_complete_skip_after_setup_writes_nothing(client, tmp_path, 
     assert resp.status_code == 200 and resp.json() == {"ok": True, "pin_set": False}
     assert path.read_text(encoding="utf-8") == '{"setup_complete": true, "marker": 1}'
     assert (await client.get("/api/auth/status")).json()["first_run"] is False
+
+
+@pytest.mark.asyncio
+async def test_blocked_app_refuses_bookmark_capture(client, monkeypatch):
+    import asyncio
+    from unittest.mock import patch
+    import screenmind.api.routes.capture as capture_route
+    from screenmind.workers.capture_worker import CaptureWorker
+
+    with patch("screenmind.config.Settings.save_runtime_overrides"):
+        worker = CaptureWorker(queue=asyncio.Queue())
+    monkeypatch.setattr(capture_route, "capture_worker", worker)
+    from screenmind.config import settings
+    with patch.object(settings, "blocked_apps", "1Password"), \
+         patch("screenmind.workers.capture_worker.get_active_app_name", return_value="1Password"):
+        resp = (await client.post("/api/capture/bookmark")).json()
+    assert resp["status"] == "error" and "blocked apps" in resp["message"]
+
+
+@pytest.mark.asyncio
+async def test_reanalyze_redacts_old_unfiltered_rows(client, db, tmp_path):
+    """Rows stored before box redaction get cleaned when re-analyzed."""
+    import json as _json
+    from datetime import datetime
+    from unittest.mock import patch
+    from PIL import Image
+    from screenmind.config import settings
+    from screenmind.storage.models import ActivityRecord, ScreenshotEntry
+
+    shot = tmp_path / "old.jpg"
+    Image.new("RGB", (200, 100), "white").save(shot)
+    aid = db.insert_activity(ScreenshotEntry(
+        timestamp=datetime.now(), screenshot_path=str(shot), window_title="Checkout",
+        detected_app_name="Chrome", bookmarked=False, analyzed=False,
+    ))
+    old_boxes = [
+        {"box": [[10, 10], [90, 10], [90, 30], [10, 30]], "text": "4111 1111", "conf": 0.9},
+        {"box": [[100, 10], [180, 10], [180, 30], [100, 30]], "text": "1111 1111", "conf": 0.9},
+    ]
+    db.update_activity_analysis(aid, ActivityRecord(), ocr_text="4111 1111\n1111 1111",
+                                ocr_boxes=_json.dumps(old_boxes))
+    fresh = (ActivityRecord(app_name="Chrome", activity_category="browsing",
+                            activity_summary="Paying with 4111 1111 1111 1111"), [])
+
+    with patch.object(settings, "sensitive_filter_enabled", True), \
+         patch.object(settings, "sensitive_filter_types", "credit_card"), \
+         patch("screenmind.engine.analyzer.GemmaAnalyzer.analyze_screenshot_fast", return_value=fresh), \
+         patch("screenmind.engine.analyzer.GemmaAnalyzer.analyze_screenshot_balanced", return_value=fresh), \
+         patch("screenmind.engine.analyzer.GemmaAnalyzer.analyze_screenshot", return_value=fresh):
+        resp = await client.post(f"/api/activities/{aid}/reanalyze")
+
+    assert resp.status_code == 200
+    row = db.get_activity_by_id(aid)
+    for field in ("ocr_text", "ocr_boxes", "organized_text", "summary"):
+        assert "1111" not in (row[field] or ""), field
+
+
+def _stored_row(db, tmp_path, **analysis_fields):
+    """An analyzed activity with a screenshot on disk; returns its id."""
+    from datetime import datetime
+    from PIL import Image
+    from screenmind.storage.models import ActivityRecord, ScreenshotEntry
+
+    shot = tmp_path / "shot.jpg"
+    Image.new("RGB", (200, 100), "white").save(shot)
+    aid = db.insert_activity(ScreenshotEntry(
+        timestamp=datetime.now(), screenshot_path=str(shot), window_title="Reset password",
+        detected_app_name="Chrome", bookmarked=False, analyzed=False,
+    ))
+    db.update_activity_analysis(aid, ActivityRecord(activity_summary="Old summary"), **analysis_fields)
+    return aid
+
+
+def _reanalyze_patches(analyze_mock):
+    from contextlib import ExitStack
+    from unittest.mock import patch
+    from screenmind.config import settings
+
+    stack = ExitStack()
+    stack.enter_context(patch.object(settings, "sensitive_filter_enabled", True))
+    stack.enter_context(patch.object(settings, "sensitive_filter_types", "credit_card,password"))
+    for name in ("analyze_screenshot_fast", "analyze_screenshot_balanced", "analyze_screenshot"):
+        stack.enter_context(patch(f"screenmind.engine.analyzer.GemmaAnalyzer.{name}", analyze_mock))
+    return stack
+
+
+@pytest.mark.asyncio
+async def test_reanalyze_filter_error_leaves_row_unchanged(client, db, tmp_path):
+    """Failing closed must not wipe a row that already has (filtered) text."""
+    from unittest.mock import MagicMock, patch
+
+    aid = _stored_row(db, tmp_path, ocr_text="Reset your password", ocr_boxes='[{"box": [[0, 0]], "text": "Reset"}]')
+    analyze = MagicMock()
+    with _reanalyze_patches(analyze),          patch("screenmind.privacy.data_filter.redact_ocr_boxes", side_effect=RuntimeError("filter bug")):
+        resp = await client.post(f"/api/activities/{aid}/reanalyze")
+
+    assert resp.status_code == 500
+    analyze.assert_not_called()
+    row = db.get_activity_by_id(aid)
+    assert row["ocr_text"] == "Reset your password"
+    assert row["ocr_boxes"] and row["summary"] == "Old summary"
+
+
+@pytest.mark.asyncio
+async def test_reanalyze_drops_corrupt_ocr_boxes(client, db, tmp_path):
+    from unittest.mock import MagicMock
+    from screenmind.storage.models import ActivityRecord
+
+    aid = _stored_row(db, tmp_path, ocr_text="Inbox", ocr_boxes="{not json")
+    analyze = MagicMock(return_value=(ActivityRecord(activity_summary="New summary"), []))
+    with _reanalyze_patches(analyze):
+        resp = await client.post(f"/api/activities/{aid}/reanalyze")
+
+    assert resp.status_code == 200
+    row = db.get_activity_by_id(aid)
+    assert row["summary"] == "New summary"
+    assert row["ocr_boxes"] is None
+
+
+@pytest.mark.asyncio
+async def test_reanalyze_redacts_kept_active_url(client, db, tmp_path):
+    """With no URL in the text, the stored one is kept — filtered like the text."""
+    from unittest.mock import MagicMock
+    from screenmind.storage.models import ActivityRecord
+
+    aid = _stored_row(db, tmp_path, ocr_text="Choose a new password",
+                      active_url="https://example.com/reset?token=abcd1234efgh")
+    analyze = MagicMock(return_value=(ActivityRecord(activity_summary="Resetting"), []))
+    with _reanalyze_patches(analyze):
+        resp = await client.post(f"/api/activities/{aid}/reanalyze")
+
+    assert resp.status_code == 200
+    url = db.get_activity_by_id(aid)["active_url"]
+    assert url.startswith("https://example.com/reset?") and "abcd1234efgh" not in url

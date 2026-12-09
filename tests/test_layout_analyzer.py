@@ -5,7 +5,7 @@ from screenmind.engine.layout_analyzer import (
     _validate_regions,
     _fallback_regions,
     _is_timestamp,
-    _group_into_rows,
+    group_into_rows,
     _format_rows_simple,
     _format_chat_messages,
     cluster_ocr_layout,
@@ -107,18 +107,18 @@ class TestIsTimestamp:
         assert _is_timestamp("02-12-24") is True
 
 
-# ── _group_into_rows ────────────────────────────────────────────────────
+# ── group_into_rows ────────────────────────────────────────────────────
 
 class TestGroupIntoRows:
     def test_empty_boxes(self):
-        assert _group_into_rows([]) == []
+        assert group_into_rows([]) == []
 
     def test_single_row(self):
         boxes = [
             {"box": [[0, 100], [50, 100], [50, 120], [0, 120]], "text": "A"},
             {"box": [[60, 102], [110, 102], [110, 122], [60, 122]], "text": "B"},
         ]
-        rows = _group_into_rows(boxes)
+        rows = group_into_rows(boxes)
         assert len(rows) == 1
         assert len(rows[0]) == 2
 
@@ -127,7 +127,7 @@ class TestGroupIntoRows:
             {"box": [[0, 100], [50, 100], [50, 120], [0, 120]], "text": "A"},
             {"box": [[0, 200], [50, 200], [50, 220], [0, 220]], "text": "B"},
         ]
-        rows = _group_into_rows(boxes)
+        rows = group_into_rows(boxes)
         assert len(rows) == 2
 
 

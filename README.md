@@ -70,7 +70,7 @@
 
 - **Three Analysis Modes** — Accurate (~76s, deep thinking + layout), Balanced (~40s, thinking), or Fast (~12s, no thinking). You choose.
 - **Per-App pHash Cache** — 3-tier caching with app-aware staleness. Communication apps refresh faster than IDEs. Significantly fewer inference calls.
-- **Chat-First GPU Priority** — Chat cancels in-flight analysis instantly. GPU freed in <1s.
+- **Chat-First GPU Priority** — Chat cancels in-flight screenshot analysis (GPU freed in <1s) and new analysis waits until the answer is done.
 - **Parallel Pipeline** — Dev context detection and embedding generation run concurrently (~2-3s savings per frame).
 - **Auto-Pause Heavy Apps** — Games, video editors, 3D software detected → capture pauses automatically.
 
@@ -508,7 +508,7 @@ Full Swagger docs at `http://127.0.0.1:7777/docs`
 | `POST` | `/api/models/pull` | Download a model variant and start it |
 | `POST` | `/api/models/delete` | Delete a downloaded model variant |
 | `POST` | `/api/capture/pause` · `/api/capture/resume` | Pause / resume capture |
-| `POST` | `/api/capture/bookmark` | Bookmarked screenshot now (refused in incognito) |
+| `POST` | `/api/capture/bookmark` | Bookmarked screenshot now (refused in incognito or while a blocked app is in front) |
 | `POST` | `/api/incognito/toggle` | Toggle incognito mode |
 | `POST` | `/api/shutdown` | Graceful shutdown (localhost only) |
 
@@ -690,13 +690,13 @@ ScreenMind/
 | **llama-server not found** | Auto-downloads correct binary from GitHub releases (CUDA/CPU auto-detected). Checks disk space first. |
 | **External llama-server running** | Auto-detects and adopts the server at `LLAMA_SERVER_HOST` — no local llama-server binary needed, and one started (or swapped to another model) after ScreenMind is picked up within ~10s. Known models show as active; unknown models show amber warning. ScreenMind won't start or switch its own server while it runs. |
 | **Model not downloaded** | Model Hub shows lock screen with download cards. Progress tracked in UI. Chat/Summary locked until ready. |
-| **GPU out of memory** | Detects OOM, retries with delay, re-queues on persistent failure. |
+| **Analysis fails** | Connection problems and server errors are retried up to 3 times with a delay; requests llama-server rejects aren't. The capture is then marked failed and backfilled later (one attempt per pass, waiting 30s → 10 min after failures). |
 | **Duplicate frames** | pHash dedup skips identical screenshots (threshold: 8 hamming distance). |
 | **Stale queue items** | Captures >3 min old auto-skipped. Backfilled during idle. |
-| **App in blocklist** | Silently skips — no screenshot saved. |
+| **App in blocklist** | Silently skips — no screenshot saved, bookmarks included. |
 | **Meeting app closed** | Process-alive check (native apps) + silence detection + 5-min timeout away from the meeting. |
 | **Voice transcription fails** | Audio + screenshot saved regardless. Playable in the Memos tab, and can be re-transcribed later. `<unusedN>` garbage tokens auto-stripped. |
-| **Chat during analysis** | Cancels in-flight inference, frees GPU in <1s, re-queues analysis. |
+| **Chat during analysis** | Cancels in-flight screenshot analysis, frees GPU in <1s, re-queues it; new analysis waits until the answer is done. Transcription and summaries are never cancelled. |
 | **Re-analyze triggered** | Full context (app name, title, URLs) passed — same quality as original analysis. |
 | **Crash recovery** | Stale meetings cleaned on startup. Unanalyzed entries backfilled. Capture pause state persisted. |
 | **Corrupt settings file** | `settings.json` is written atomically; an unreadable file is kept as `settings.json.corrupt-<timestamp>` instead of being overwritten. |

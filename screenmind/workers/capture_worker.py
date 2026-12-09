@@ -30,6 +30,13 @@ logger = logging.getLogger("screenmind.workers.capture_worker")
 CHANGE_COOLDOWN = 10
 
 
+def _is_blocked_app(app_name: Optional[str]) -> bool:
+    """True if app_name is in the user's blocked apps (privacy zones)."""
+    if not app_name:
+        return False
+    return app_name.lower() in [a.lower() for a in settings.blocked_apps_list]
+
+
 @dataclass
 class CaptureResult:
     """A single captured screenshot with metadata."""
@@ -43,6 +50,10 @@ class CaptureResult:
     activity_id: Optional[int] = None
     a11y_text: Optional[str] = None  # Pre-captured at screenshot time (correct window)
     phash: Optional[object] = None  # imagehash.ImageHash for per-app cache comparison
+    # Analysis bookkeeping (set by AnalysisWorker)
+    backfill: bool = False         # Re-analysis of an earlier capture, not a live one
+    oom_requeues: int = 0          # Times put back in the queue after running out of memory
+    quality_retried: bool = False  # Already re-asked once for missing fields
 
 
 class CaptureWorker:
@@ -166,9 +177,7 @@ class CaptureWorker:
         try:
             # Check privacy zones
             app_name = get_active_app_name()
-            if app_name and app_name.lower() in [
-                a.lower() for a in settings.blocked_apps_list
-            ]:
+            if _is_blocked_app(app_name):
                 return
 
             # Auto-pause for heavy apps (games, video editors)
@@ -261,19 +270,24 @@ class CaptureWorker:
         except Exception as e:
             logger.error(f"Error: {e}")
 
-    def trigger_bookmark(self) -> bool:
+    def request_bookmark(self) -> Optional[str]:
         """
         Queue an immediate bookmarked capture (hotkey, dashboard, MCP, agents).
         The capture loop picks it up on its next tick.
 
-        Returns False without capturing while incognito is on.
+        Returns None when queued, or why nothing will be captured:
+        "incognito" or "blocked_app" (a blocked app is in the foreground).
+        Looks up the foreground app, so call it off the event loop.
         """
         if self.incognito:
             logger.info("Bookmark capture ignored (incognito).")
-            return False
+            return "incognito"
+        if settings.blocked_apps_list and _is_blocked_app(get_active_app_name()):
+            logger.info("Bookmark capture ignored (blocked app in foreground).")
+            return "blocked_app"
         self._pending_bookmark = True
         logger.info("Bookmark capture queued.")
-        return True
+        return None
 
     def set_incognito(self, enabled: bool):
         """Turn incognito on/off: pauses capture and suspends meeting recording.
@@ -294,6 +308,12 @@ class CaptureWorker:
         """Perform an immediate bookmarked capture."""
         window_title = get_active_window_title()
         app_name = get_active_app_name()
+
+        # Checked again here: the foreground app may have changed since the
+        # bookmark was requested
+        if _is_blocked_app(app_name):
+            logger.info("Bookmark capture skipped (blocked app in foreground).")
+            return
 
         result = self._screen.capture()
         if result is None:

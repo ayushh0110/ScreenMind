@@ -144,16 +144,9 @@ async def main():
 
     logger.info(f"Data directory: {settings.data_path}")
     logger.info(f"Capture interval: {settings.capture_interval}s")
-    logger.info(f"Model: {settings.active_model} ({settings.gemma_mode} mode)")
+    logger.info(f"Model: {settings.active_model} ({settings.analysis_mode} analysis)")
     if settings.blocked_apps_list:
         logger.info(f"Privacy zones: {', '.join(settings.blocked_apps_list)}")
-    if settings.gemma_mode == "api":
-        _safe_print("")
-        _safe_print("=" * 70)
-        _safe_print("WARNING: gemma_mode=api — screenshots are sent to Google AI Studio!")
-        _safe_print("   This disables the local-only privacy guarantee.")
-        _safe_print("   Set GEMMA_MODE=local to keep all data on your machine.")
-        _safe_print("=" * 70)
     _safe_print()
 
     # ── llama-server ─────────────────────────────────────────────────
@@ -229,8 +222,11 @@ async def main():
     voice_recorder = VoiceRecorder()
 
     def _on_bookmark():
-        if capture_worker.trigger_bookmark():
+        refusal = capture_worker.request_bookmark()
+        if refusal is None:
             show_overlay_notification("📌 Bookmarked", "Screenshot captured and bookmarked", duration=2.5, color="#10b981")
+        elif refusal == "blocked_app":
+            show_overlay_notification("🚫 Blocked App", "This app is in your blocked apps — nothing captured", duration=2.5, color="#f59e0b")
         else:
             show_overlay_notification("🕶️ Incognito", "Nothing is captured while incognito is on", duration=2.5, color="#f59e0b")
 
@@ -378,6 +374,8 @@ async def main():
 
     # ── Cleanup ──────────────────────────────────────────────────────
     logger.info("Shutting down...")
+    from screenmind.engine import llm_client
+    llm_client.begin_shutdown()  # Abort background analysis, start no more
     capture_worker.stop()
     analysis_worker.stop()
     audio_worker.force_stop()

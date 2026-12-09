@@ -439,11 +439,8 @@ The user has set up this agent with the following instructions:
 Now execute the agent's instructions based on this data. Be specific, actionable, and reference actual apps/activities."""
 
     try:
-        from screenmind.engine.llm_client import _cancel_event
         result = ""
         for attempt in range(3):
-            if _cancel_event.is_set():
-                raise RuntimeError("Inference cancelled, skipping retry")
             temp = 0.3 + (attempt * 0.1)
             result = llm_client.generate(
                 prompt=prompt,
@@ -457,7 +454,7 @@ Now execute the agent's instructions based on this data. Be specific, actionable
             raise RuntimeError("Gemma returned empty output after 3 attempts")
         return upgrade_hint + result if upgrade_hint else result
     except RuntimeError:
-        raise  # Let our own errors (empty output, cancellation) through unmodified
+        raise  # Let our own errors (empty output) through unmodified
     except Exception as e:
         raise RuntimeError(f"Gemma call failed: {e}")
 

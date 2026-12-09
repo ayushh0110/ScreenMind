@@ -197,9 +197,9 @@ class TestAnalysisWorkerFocusHook:
 
     @patch("screenmind.integrations.smart_notify.check_focus")
     def test_backfill_skipped(self, mock_focus):
-        worker = self._worker()
-        worker._is_backfill = True
-        worker._check_focus(self._capture(), "coding")
+        capture = self._capture()
+        capture.backfill = True
+        self._worker()._check_focus(capture, "coding")
         mock_focus.assert_not_called()
 
     @patch("screenmind.integrations.smart_notify.check_focus")

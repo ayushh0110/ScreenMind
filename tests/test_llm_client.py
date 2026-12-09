@@ -7,8 +7,29 @@ import httpx
 from screenmind.engine.llm_client import (
     InferenceCancelled, cancel_current_inference, is_inference_active,
     chat, chat_with_images, transcribe_audio, generate, is_available,
-    get_server_status, _cancel_event, _client_lock,
+    get_server_status, user_priority,
 )
+from screenmind.engine import llm_client as _llm_mod
+
+
+class _SignallingCondition(threading.Condition):
+    """Condition that reports when someone starts waiting on it, so tests
+    can wait for that instead of sleeping."""
+
+    def __init__(self):
+        super().__init__()
+        self.waiting = threading.Event()
+
+    def wait_for(self, predicate, timeout=None):
+        self.waiting.set()
+        return super().wait_for(predicate, timeout)
+
+
+def _ok_response(content="ok"):
+    resp = MagicMock()
+    resp.json.return_value = {"choices": [{"message": {"content": content}}]}
+    resp.raise_for_status = MagicMock()
+    return resp
 
 
 class TestInferenceCancellation:
@@ -25,39 +46,161 @@ class TestInferenceCancellation:
         """Cancel when nothing is running doesn't crash."""
         cancel_current_inference()
 
-    def test_cancel_sets_event(self):
-        """Cancel sets the cancel event flag."""
-        _cancel_event.clear()
+    def test_cancel_with_nothing_running_returns_false(self):
+        assert cancel_current_inference() is False
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_stale_cancel_does_not_affect_later_request(self, mock_client_cls):
+        """A cancel with nothing in flight must not cancel the next request."""
         cancel_current_inference()
-        assert _cancel_event.is_set()
-        _cancel_event.clear()
+        mock_client_cls.return_value.post.return_value = _ok_response("hi")
+        assert chat([{"role": "user", "content": "test"}], cancellable=True) == "hi"
 
     @patch("screenmind.engine.llm_client.httpx.Client")
-    def test_chat_clears_cancel_event_on_start(self, mock_client_cls):
-        """Each chat() call clears stale cancel flags."""
-        _cancel_event.set()
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = {"choices": [{"message": {"content": "hi"}}]}
-        mock_resp.raise_for_status = MagicMock()
-        mock_client_cls.return_value.post.return_value = mock_resp
-        chat([{"role": "user", "content": "test"}])
-        # Flag should be cleared at start of chat()
-        assert not _cancel_event.is_set()
+    def test_cancellable_request_raises_cancelled(self, mock_client_cls):
+        """Cancelling a cancellable request closes its client and raises InferenceCancelled."""
+        client = mock_client_cls.return_value
+        cancelled = []
 
-    @patch("screenmind.engine.llm_client.httpx.Client")
-    def test_chat_raises_cancelled_when_flag_set(self, mock_client_cls):
-        """If cancel flag is set during request, InferenceCancelled is raised."""
-        def side_effect(*args, **kwargs):
-            _cancel_event.set()
-            raise httpx.ConnectError("closed")
-        mock_client_cls.return_value.post.side_effect = side_effect
+        def post(*args, **kwargs):
+            cancelled.append(cancel_current_inference())
+            raise httpx.ReadError("connection closed")
+        client.post.side_effect = post
+
         with pytest.raises(InferenceCancelled):
-            chat([{"role": "user", "content": "test"}])
-        _cancel_event.clear()
+            chat([{"role": "user", "content": "test"}], cancellable=True)
+        assert cancelled == [True]
+        client.close.assert_called()
+        assert is_inference_active() is False
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_non_cancellable_request_is_left_running(self, mock_client_cls):
+        """Transcription, summaries, agents and chat itself are never cancelled."""
+        client = mock_client_cls.return_value
+        cancelled = []
+
+        def post(*args, **kwargs):
+            cancelled.append(cancel_current_inference())
+            client.close.assert_not_called()
+            return _ok_response("transcript")
+        client.post.side_effect = post
+
+        assert chat([{"role": "user", "content": "test"}]) == "transcript"
+        assert cancelled == [False]
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_plain_error_is_not_reported_as_cancelled(self, mock_client_cls):
+        mock_client_cls.return_value.post.side_effect = httpx.ConnectError("refused")
+        with pytest.raises(httpx.ConnectError):
+            chat([{"role": "user", "content": "test"}], cancellable=True)
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_chat_with_images_passes_cancellable(self, mock_client_cls):
+        client = mock_client_cls.return_value
+
+        def post(*args, **kwargs):
+            cancel_current_inference()
+            raise httpx.ReadError("connection closed")
+        client.post.side_effect = post
+
+        with pytest.raises(InferenceCancelled):
+            chat_with_images("describe", [b"img"], cancellable=True)
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_cancellable_request_waits_for_user_priority(self, mock_client_cls, monkeypatch):
+        """Background analysis doesn't start while chat holds priority."""
+        state = _SignallingCondition()
+        monkeypatch.setattr(_llm_mod, "_state", state)
+        mock_client_cls.return_value.post.return_value = _ok_response("done")
+        result = []
+        t = threading.Thread(target=lambda: result.append(
+            chat([{"role": "user", "content": "analyze"}], cancellable=True)))
+
+        with user_priority():
+            t.start()
+            assert state.waiting.wait(5), "the request never waited for chat"
+            mock_client_cls.return_value.post.assert_not_called()
+        t.join(5)
+        assert result == ["done"]
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_begin_shutdown_releases_waiting_requests_without_sending(self, mock_client_cls, monkeypatch):
+        """A priority holder that never ends (server thread gone) can't stall
+        exit, and the released request doesn't start on a stopping server."""
+        state = _SignallingCondition()
+        monkeypatch.setattr(_llm_mod, "_state", state)
+        monkeypatch.setattr(_llm_mod, "_shutting_down", False)
+        mock_client_cls.return_value.post.return_value = _ok_response("done")
+        result = []
+
+        def run():
+            try:
+                result.append(chat([{"role": "user", "content": "analyze"}], cancellable=True))
+            except InferenceCancelled as e:
+                result.append(e)
+        t = threading.Thread(target=run)
+
+        with user_priority():
+            t.start()
+            assert state.waiting.wait(5)
+            _llm_mod.begin_shutdown()
+            t.join(5)
+            # Released while priority is still held
+            assert len(result) == 1 and isinstance(result[0], InferenceCancelled)
+        mock_client_cls.return_value.post.assert_not_called()
+        assert not is_inference_active()
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_after_shutdown_only_background_analysis_is_refused(self, mock_client_cls, monkeypatch):
+        monkeypatch.setattr(_llm_mod, "_shutting_down", False)
+        post = mock_client_cls.return_value.post
+        post.return_value = _ok_response("transcript")
+        _llm_mod.begin_shutdown()
+
+        with pytest.raises(InferenceCancelled):
+            chat([{"role": "user", "content": "analyze"}], cancellable=True)
+        post.assert_not_called()
+        # Transcription, summaries etc. still finish
+        assert generate("summarize") == "transcript"
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_begin_shutdown_aborts_analysis_in_flight(self, mock_client_cls, monkeypatch):
+        monkeypatch.setattr(_llm_mod, "_shutting_down", False)
+        client = mock_client_cls.return_value
+
+        def post(*args, **kwargs):
+            _llm_mod.begin_shutdown()  # Arrives mid-request
+            client.close.assert_called()  # The connection is dropped
+            raise httpx.ReadError("connection closed")
+        client.post.side_effect = post
+
+        with pytest.raises(InferenceCancelled):
+            chat([{"role": "user", "content": "analyze"}], cancellable=True)
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_non_cancellable_request_ignores_user_priority(self, mock_client_cls):
+        """Transcription etc. must not wait behind chat."""
+        mock_client_cls.return_value.post.return_value = _ok_response("now")
+        with user_priority():
+            assert generate("summarize") == "now"
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_priority_wait_is_bounded(self, mock_client_cls, monkeypatch):
+        """A stuck priority holder can't stall analysis forever."""
+        monkeypatch.setattr(_llm_mod, "PRIORITY_WAIT_MAX", 0.05)
+        mock_client_cls.return_value.post.return_value = _ok_response("late")
+        with user_priority():
+            assert chat([{"role": "user", "content": "x"}], cancellable=True) == "late"
+
+    def test_user_priority_released_on_error(self):
+        with pytest.raises(RuntimeError):
+            with user_priority():
+                raise RuntimeError("boom")
+        assert _llm_mod._priority_holders == 0
 
     @patch("screenmind.engine.llm_client.httpx.Client")
     def test_active_client_set_during_request(self, mock_client_cls):
-        """_active_client is set during request and cleared after."""
+        """A request counts as active while in flight, and not after."""
         active_during = []
 
         def capture_post(*args, **kwargs):

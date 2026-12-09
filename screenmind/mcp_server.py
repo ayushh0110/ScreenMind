@@ -341,7 +341,14 @@ def capture_now() -> str:
             headers={"Content-Type": "application/json"},
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
-            return json.dumps({"status": "captured", "message": "Screenshot captured and queued for analysis."})
+            try:
+                answer = json.loads(resp.read())
+            except Exception:
+                answer = None
+        # The app refuses while incognito or a blocked app is in front
+        if isinstance(answer, dict) and answer.get("status") == "error":
+            return json.dumps({"status": "error", "message": answer.get("message", "Capture refused.")})
+        return json.dumps({"status": "captured", "message": "Screenshot captured and queued for analysis."})
     except urllib.error.URLError:
         return json.dumps({
             "status": "error",

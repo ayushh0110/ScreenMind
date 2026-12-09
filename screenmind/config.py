@@ -196,7 +196,8 @@ class Settings(BaseSettings):
     # ── Model ────────────────────────────────────────────────────────────
     gemma_mode: Literal["local", "api"] = Field(
         default="local",
-        description="'local' for llama-server, 'api' for Google AI Studio (sends data to Google)",
+        description="Legacy field, unused: all inference runs locally via llama-server. "
+                    "Kept so older .env files with GEMMA_MODE still load.",
     )
     ollama_model: str = Field(
         default="gemma4:e2b",
@@ -224,7 +225,7 @@ class Settings(BaseSettings):
     )
     google_api_key: Optional[str] = Field(
         default=None,
-        description="Google AI Studio API key (for api mode)",
+        description="Legacy field, unused (no cloud inference). Kept so older .env files still load.",
     )
 
     # ── Developer Context ────────────────────────────────────────────────
@@ -329,7 +330,7 @@ class Settings(BaseSettings):
     # ── Privacy & Security ────────────────────────────────────────────────
     sensitive_filter_enabled: bool = Field(default=True, description="Filter sensitive data (credit cards, SSNs, API keys) from captured text")
     sensitive_filter_types: str = Field(default="credit_card,ssn,api_key,jwt,password", description="Comma-separated filter types")
-    dashboard_pin_hash: str = Field(default="", description="SHA-256 hash of dashboard PIN (empty = no lock)")
+    dashboard_pin_hash: str = Field(default="", description="Salted PBKDF2-SHA256 hash of the dashboard PIN, 'salt$hash' (empty = no lock)")
     dashboard_lock_timeout: int = Field(default=30, description="Minutes before dashboard auto-locks")
     encryption_enabled: bool = Field(default=False, description="Encrypt screenshots at rest (AES via OS keyring)")
 

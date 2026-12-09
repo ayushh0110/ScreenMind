@@ -190,7 +190,7 @@ def _is_timestamp(text: str) -> bool:
     return bool(re.search(r'\d{2}[-./]\d{2}[-./]\d{2,4}', text))
 
 
-def _group_into_rows(boxes: List[Dict]) -> List[List[Dict]]:
+def group_into_rows(boxes: List[Dict]) -> List[List[Dict]]:
     """Group OCR boxes into visual rows by Y-position proximity."""
     if not boxes:
         return []
@@ -214,7 +214,7 @@ def _group_into_rows(boxes: List[Dict]) -> List[List[Dict]]:
 
 def _format_rows_simple(boxes: List[Dict]) -> str:
     """Format boxes as simple Y-grouped rows, joined with two spaces."""
-    rows = _group_into_rows(boxes)
+    rows = group_into_rows(boxes)
     lines = []
     for row in rows:
         row.sort(key=lambda b: b['box'][0][0])

@@ -15,7 +15,11 @@ async def bookmark_capture():
     """Trigger an instant bookmarked screenshot capture."""
     if not capture_worker:
         return {"status": "error", "message": "Capture worker not available"}
-    if not capture_worker.trigger_bookmark():
+    # Looks up the foreground app (a subprocess on some Linux setups)
+    refusal = await asyncio.to_thread(capture_worker.request_bookmark)
+    if refusal == "blocked_app":
+        return {"status": "error", "message": "The app in the foreground is in your blocked apps — nothing is captured."}
+    if refusal == "incognito":
         return {"status": "error", "message": "Incognito mode is on — nothing is captured."}
     return {"status": "captured", "message": "Screenshot captured and bookmarked."}
 

@@ -115,7 +115,7 @@ This opens a web UI where you can call each tool interactively.
 ## How It Works
 
 - The MCP server is a **separate process**. It reads ScreenMind's local SQLite database directly, so search and history tools work even when the ScreenMind app isn't running.
-- `capture_now` asks the running app to take a bookmarked screenshot through its local API (`127.0.0.1:7777`). It returns an error if the app isn't running, and captures nothing while **incognito mode** is on.
+- `capture_now` asks the running app to take a bookmarked screenshot through its local API (`127.0.0.1:7777`). It returns an error if the app isn't running, and captures nothing (returning the reason) while **incognito mode** is on or an app in your blocked apps is in front.
 - `get_screenshot` returns a file path inside ScreenMind's screenshots folder. If screenshot encryption is enabled, the file at that path is encrypted.
 
 ## Privacy

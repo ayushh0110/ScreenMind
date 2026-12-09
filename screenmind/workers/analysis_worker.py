@@ -3,27 +3,35 @@ Analysis Worker
 Consumes screenshots from the capture queue, sends them to Gemma 4,
 enriches with developer context and semantic embeddings, then stores everything.
 
-Two analysis modes (configurable via settings.analysis_mode):
+Three analysis modes (configurable via settings.analysis_mode):
   - "merged" (Accurate): Single LLM call with thinking (~76s). Gemma detects
     layout regions + produces analysis in one pass. Best for complex layouts.
+  - "balanced": Analysis-only LLM call with thinking (~40s) + OCR-based
+    layout clustering.
   - "fast": No-thinking LLM call for analysis (~12s) + instant OCR-based
     layout clustering. 6x faster, no LLM needed for layout.
 
 Per-app pHash cache avoids redundant processing for similar screens:
-  - identical (diff <= 2): skip OCR + Gemma, reuse everything from cache
-  - minor (diff 3-7): reuse layout + Gemma analysis, re-run OCR
-  - full (diff > 7): run full pipeline
+  - identical (diff <= 3): skip OCR + Gemma, reuse everything from cache
+  - minor (diff 4-10, cache still fresh): reuse layout + Gemma analysis, re-run OCR
+  - full (diff 11+, or stale cache): run full pipeline
+
+Analysis requests are cancellable: chat pre-empts them, and a cancelled
+capture is re-queued at the front (see llm_client.user_priority).
 """
 
 import asyncio
+import json
 import logging
 import re
 import time
 from collections import OrderedDict, deque
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import Optional
 
+import httpx
 from PIL import Image
 
 from screenmind.config import settings
@@ -32,6 +40,9 @@ from screenmind.engine.dev_context import DevContextDetector
 from screenmind.engine.embedder import Embedder
 from screenmind.engine.llm_client import InferenceCancelled
 from screenmind.engine.ocr import OCRExtractor
+from screenmind.privacy.data_filter import (
+    active_redaction_types, redact_analysis, redact_extracted, redact_text,
+)
 from screenmind.storage.database import Database
 from screenmind.storage.models import ScreenshotEntry, ActivityRecord
 from screenmind.workers.capture_worker import CaptureResult
@@ -47,6 +58,37 @@ _URL_RE = re.compile(
 )
 # Only live captures drive notifications about what the user is doing now
 FOCUS_CHECK_MAX_AGE_SECONDS = 180
+
+# Backfill back-off: after a failed backfill, wait before the next one
+# (doubling up to the max, reset by a success). A row that fails this many
+# times while llama-server is reachable is left alone until restart; failures
+# while the server is down don't count, so those rows are analyzed once it's back.
+BACKFILL_BACKOFF_START = 30
+BACKFILL_BACKOFF_MAX = 600
+BACKFILL_MAX_ATTEMPTS = 3
+
+# Live captures get this many analysis attempts. Backfill makes one attempt
+# per pass: its own back-off is the retry, so the two don't multiply.
+ANALYSIS_ATTEMPTS = 3
+
+
+class Outcome(str, Enum):
+    """What _process() did with a capture."""
+    OK = "ok"                # Analysis stored
+    FAILED = "failed"        # Stored as failed (backfill retries it later)
+    CANCELLED = "cancelled"  # Yielded to chat, re-queued at the front
+    REQUEUED = "requeued"    # Out of memory, put back in the queue
+    SKIPPED = "skipped"      # Screenshot or row deleted meanwhile
+
+
+def _is_retryable(error: Exception) -> bool:
+    """Connection problems and server errors may pass. A request the server
+    rejects (4xx, e.g. too large for the context) would fail the same way."""
+    if isinstance(error, httpx.HTTPStatusError):
+        code = error.response.status_code
+        return code >= 500 or code in (408, 429)
+    return True
+
 
 # Common noise URLs that aren't the "active page"
 _URL_NOISE = {'http://localhost', 'http://127.0.0.1', 'https://fonts.googleapis.com',
@@ -104,7 +146,6 @@ class AnalysisWorker:
         self._running = False
         self._processed = 0
         self._errors = 0
-        self._is_backfill = False  # Set by _backfill_skipped for method labeling
 
         # Lazy-init embedder (large model download on first use)
         self._embedder_available = True
@@ -118,6 +159,11 @@ class AnalysisWorker:
         # Priority re-queue: items cancelled by chat pre-emption go here
         # and are processed BEFORE new queue items (front-of-queue behavior)
         self._priority_items: deque = deque()
+
+        # Backfill back-off (see BACKFILL_* above)
+        self._backfill_failures: dict = {}  # activity_id -> failures with server up
+        self._backfill_backoff = 0.0
+        self._backfill_resume_at = 0.0  # time.monotonic()
 
     def _ensure_embedder(self):
         """Lazy-load the embedding model."""
@@ -210,7 +256,13 @@ class AnalysisWorker:
                     logger.debug(f"Skipped stale capture ({age_seconds:.0f}s old)")
                     continue
 
-                await self._process(capture)
+                if capture.backfill:
+                    # A backfill pre-empted by chat comes back here: still
+                    # one attempt, and the same bookkeeping as in backfill
+                    outcome = await self._process(capture, attempts=1)
+                    await self._backfill_done(capture.activity_id, outcome)
+                else:
+                    await self._process(capture)
                 if not from_priority:
                     self._queue.task_done()
 
@@ -220,14 +272,17 @@ class AnalysisWorker:
                 logger.error(f"Unexpected error: {e}")
                 self._errors += 1
 
-    async def _process(self, capture: CaptureResult):
-        """Process a single screenshot through the full pipeline."""
+    async def _process(self, capture: CaptureResult, attempts: int = ANALYSIS_ATTEMPTS) -> Outcome:
+        """Process a single screenshot through the full pipeline.
+
+        attempts: how many times to try the Gemma call on a retryable error.
+        """
         start = time.time()
 
         # Guard: skip if screenshot was deleted (user cleared timeline mid-queue)
         if capture.filepath and not capture.filepath.exists():
             logger.debug(f"Skipping — screenshot deleted: {capture.filepath.name}")
-            return
+            return Outcome.SKIPPED
 
         # Guard: skip if DB row was deleted (user cleared timeline after capture)
         if capture.activity_id:
@@ -236,7 +291,7 @@ class AnalysisWorker:
             ).fetchone()
             if not row_exists:
                 logger.debug(f"Skipping — activity #{capture.activity_id} deleted from DB")
-                return
+                return Outcome.SKIPPED
 
         # Use existing DB entry (inserted by CaptureWorker for instant timeline display)
         # or create one if not present (backward compat)
@@ -260,6 +315,11 @@ class AnalysisWorker:
             #    Compare pHash against last analyzed frame for same (app, title).
             cache_key = (capture.app_name or "unknown", (capture.window_title or "")[:100])
             cached = self._app_cache.get(cache_key)
+            redact_types = active_redaction_types(settings)
+            if cached and cached.get("redact_types") != redact_types:
+                # Cached under different filter settings (e.g. the filter was
+                # just turned on) — don't reuse its text
+                cached = None
             tier = "full"  # default: full Gemma call
 
             if cached and capture.phash and not capture.bookmarked:
@@ -280,7 +340,7 @@ class AnalysisWorker:
             # --- Tier "identical": copy everything from cache, skip OCR entirely ---
             if tier == "identical":
                 active_url = cached.get("active_url")
-                method_label = "backfill:cache:identical" if self._is_backfill else "cache:identical"
+                method_label = "backfill:cache:identical" if capture.backfill else "cache:identical"
                 self._db.update_activity_analysis(
                     activity_id=activity_id,
                     analysis=cached["analysis"],
@@ -298,7 +358,7 @@ class AnalysisWorker:
                 logger.info(f"#{self._processed} in {elapsed:.1f}s: "
                       f"{cached['analysis'].app_name} ({cached['analysis'].activity_category}) "
                       f"[cache: identical]")
-                return
+                return Outcome.OK
 
             # 3. Text extraction (only for minor/full tiers)
             ocr_text = None
@@ -340,9 +400,6 @@ class AnalysisWorker:
                 ocr_raw, ocr_boxes = await asyncio.get_event_loop().run_in_executor(
                     None, lambda: self._ocr.extract_text_with_boxes(capture.image)
                 )
-                if ocr_boxes:
-                    import json
-                    ocr_boxes_json = json.dumps(ocr_boxes)
 
                 if ocr_raw:
                     if a11y_is_content and ocr_text:
@@ -366,15 +423,13 @@ class AnalysisWorker:
                             ocr_text = ocr_raw
                             text_method = "ocr"
 
-            # 3c. Sensitive data filter — redact before AI + storage
-            if settings.sensitive_filter_enabled and ocr_text:
-                try:
-                    from screenmind.privacy.data_filter import filter_sensitive_text, parse_enabled_types
-                    enabled_types = parse_enabled_types(settings.sensitive_filter_types)
-                    filter_result = filter_sensitive_text(ocr_text, enabled_types)
-                    ocr_text = filter_result["clean_text"]
-                except Exception as e:
-                    logger.warning(f"Sensitive filter error: {e}")
+            # 3c. Sensitive data filter — redact before AI + storage. The OCR
+            #     boxes are stored too (search highlighting) and organized_text
+            #     is built from them, so they're redacted as well.
+            if redact_types is not None:
+                ocr_text, ocr_boxes = redact_extracted(ocr_text, ocr_boxes, redact_types)
+            if ocr_boxes:
+                ocr_boxes_json = json.dumps(ocr_boxes)
 
             # 3d. Extract URLs from text (for Gemma hint + DB storage)
             found_urls = _extract_all_urls(ocr_text)
@@ -405,7 +460,7 @@ class AnalysisWorker:
                 # --- Tier "full": run Gemma analysis + layout detection ---
                 tier_label = "full"
 
-                async def _run_analysis():
+                async def _run_analysis(max_attempts, requeue_on_oom=True):
                     """Gemma 4 analysis + layout with smart OOM retry."""
                     OOM_KEYWORDS = {"memory", "oom", "resource", "allocat", "failed to load"}
                     _MODE_MAP = {
@@ -414,8 +469,7 @@ class AnalysisWorker:
                         "merged": self._analyzer.analyze_screenshot,
                     }
                     analyze_fn = _MODE_MAP.get(settings.analysis_mode, self._analyzer.analyze_screenshot_fast)
-                    max_retries = 3
-                    for attempt in range(max_retries):
+                    for attempt in range(max_attempts):
                         try:
                             return await asyncio.get_event_loop().run_in_executor(
                                 None,
@@ -425,31 +479,33 @@ class AnalysisWorker:
                                     app_name_hint=capture.app_name,
                                     ocr_text=ocr_text,
                                     active_urls=found_urls,
+                                    cancellable=True,  # Chat may pre-empt
                                 ),
                             )
                         except InferenceCancelled:
                             raise  # Don't retry — bubble up for re-queue
                         except Exception as e:
+                            if not _is_retryable(e):
+                                raise  # Would fail the same way again
                             err_msg = str(e).lower()
                             is_oom = any(kw in err_msg for kw in OOM_KEYWORDS)
-                            if attempt < max_retries - 1:
+                            if attempt < max_attempts - 1:
                                 wait = 15 * (attempt + 1) if is_oom else 2 ** (attempt + 1)
                                 kind = "OOM" if is_oom else "Error"
                                 logger.warning(f"{kind} (attempt {attempt + 1}), retry in {wait}s: {e}", exc_info=is_oom)
                                 await asyncio.sleep(wait)
                             else:
-                                retry_count = getattr(capture, '_retry_count', 0)
-                                if retry_count < 2 and is_oom:
-                                    capture._retry_count = retry_count + 1
+                                if requeue_on_oom and capture.oom_requeues < 2 and is_oom:
+                                    capture.oom_requeues += 1
                                     await self._queue.put(capture)
-                                    logger.warning(f"Re-queued (attempt {retry_count + 1}/2): {e}", exc_info=True)
+                                    logger.warning(f"Re-queued (attempt {capture.oom_requeues}/2): {e}", exc_info=True)
                                     return None
                                 raise
 
-                result = await _run_analysis()
+                result = await _run_analysis(attempts)
 
                 if result is None:
-                    return  # Re-queued or fatal
+                    return Outcome.REQUEUED
 
                 analysis, layout_regions = result
 
@@ -462,11 +518,20 @@ class AnalysisWorker:
                 if not analysis.activity_category or analysis.activity_category == "other":
                     _missing.append("category")
 
-                if _missing and not getattr(capture, '_quality_retried', False):
-                    capture._quality_retried = True
+                if _missing and not capture.quality_retried:
+                    capture.quality_retried = True
                     logger.debug(f"Missing fields ({', '.join(_missing)}) — retrying analysis...")
                     await asyncio.sleep(1)
-                    retry_result = await _run_analysis()
+                    # One attempt, no re-queue. If it fails or chat pre-empts
+                    # it, keep the (incomplete but usable) first result.
+                    try:
+                        retry_result = await _run_analysis(1, requeue_on_oom=False)
+                    except InferenceCancelled:
+                        logger.debug("Quality retry yielded to chat — keeping original")
+                        retry_result = None
+                    except Exception as e:
+                        logger.debug(f"Quality retry failed — keeping original: {e}")
+                        retry_result = None
                     if retry_result:
                         retry_analysis, retry_regions = retry_result
                         # Take retry if it filled more fields
@@ -495,6 +560,13 @@ class AnalysisWorker:
                             text_method += "+layout"
                     except Exception as e:
                         logger.debug(f"Text organization failed (non-fatal): {e}")
+
+            if redact_types is not None:
+                analysis = redact_analysis(analysis, redact_types)
+                # Built from boxes that are already redacted (split secrets
+                # included); this pass is a backstop for the joined text
+                if organized_text:
+                    organized_text = redact_text(organized_text, redact_types)
 
             # 4+5. Developer context + Semantic embedding — run in parallel
             #       Both are independent CPU tasks, no shared state.
@@ -539,7 +611,7 @@ class AnalysisWorker:
 
             # 6. Update DB with all results
             analysis_label = f"cache:minor" if tier == "minor" else f"full:{settings.analysis_mode}"
-            if self._is_backfill:
+            if capture.backfill:
                 analysis_label = f"backfill:{analysis_label}"
             self._db.update_activity_analysis(
                 activity_id=activity_id,
@@ -564,6 +636,7 @@ class AnalysisWorker:
                     "embedding": embedding,
                     "active_url": active_url,
                     "timestamp": cached["timestamp"] if tier == "minor" else time.time(),
+                    "redact_types": redact_types,
                 }
                 # LRU eviction
                 if len(self._app_cache) > self._APP_CACHE_MAX:
@@ -624,12 +697,16 @@ class AnalysisWorker:
                 parts.append("[*]")
 
             logger.info(" ".join(parts))
+            return Outcome.OK
 
         except InferenceCancelled:
-            # Chat pre-empted this analysis — re-queue at front, not an error
+            # Chat pre-empted this analysis (or the app is shutting down) —
+            # re-queue at front, not an error
             elapsed = time.time() - start
             self._priority_items.append(capture)
-            logger.info(f"Yielded to chat after {elapsed:.1f}s, re-queued at front (priority: {len(self._priority_items)})")
+            logger.info(f"Analysis cancelled after {elapsed:.1f}s (chat priority or shutdown), "
+                        f"re-queued at front (priority: {len(self._priority_items)})")
+            return Outcome.CANCELLED
 
         except Exception as e:
             elapsed = time.time() - start
@@ -646,10 +723,11 @@ class AnalysisWorker:
                 ),
                 status="failed",
             )
+            return Outcome.FAILED
 
     def _check_focus(self, capture: CaptureResult, category: str):
         """Run the focus-streak notification for a freshly analyzed capture."""
-        if self._is_backfill:
+        if capture.backfill:
             return
         if (datetime.now() - capture.timestamp).total_seconds() > FOCUS_CHECK_MAX_AGE_SECONDS:
             return
@@ -663,15 +741,21 @@ class AnalysisWorker:
         """Re-analyze one unanalyzed or skipped entry when idle.
         Catches: entries from crashes (analyzed=0) + stale skips.
         """
+        if time.monotonic() < self._backfill_resume_at:
+            return  # Backing off after a failure
         try:
             conn = self._db._get_conn()
-            row = conn.execute(
+            given_up = {aid for aid, n in self._backfill_failures.items()
+                        if n >= BACKFILL_MAX_ATTEMPTS}
+            rows = conn.execute(
                 """SELECT id, screenshot_path, window_title, detected_app, ocr_text, ocr_boxes
                    FROM activities
                    WHERE status IN ('pending', 'skipped', 'failed')
                      AND DATE(timestamp) = DATE('now', 'localtime')
-                   ORDER BY timestamp DESC LIMIT 1""",
-            ).fetchone()
+                   ORDER BY timestamp DESC LIMIT ?""",
+                (len(given_up) + 1,),
+            ).fetchall()
+            row = next((r for r in rows if r[0] not in given_up), None)
 
             if not row:
                 return  # No skipped entries — nothing to backfill
@@ -722,17 +806,56 @@ class AnalysisWorker:
                 activity_id=activity_id,
                 a11y_text=None,
                 phash=phash,
+                backfill=True,
             )
 
-            self._is_backfill = True
-            try:
-                await self._process(capture)
-            finally:
-                self._is_backfill = False
-            logger.info(f"Backfill #{activity_id} complete")
+            # One attempt per pass: the back-off below is the retry
+            outcome = await self._process(capture, attempts=1)
+            await self._backfill_done(activity_id, outcome)
 
         except Exception as e:
             logger.error(f"Backfill error: {e}")
+
+    async def _backfill_done(self, activity_id: int, outcome: Outcome):
+        """Record how a backfill attempt went, wherever it ran (one pre-empted
+        by chat finishes later in the main loop)."""
+        if outcome is Outcome.FAILED:
+            await self._backfill_failed(activity_id)
+        elif outcome is Outcome.OK:
+            self._backfill_failures.pop(activity_id, None)
+            self._backfill_backoff = 0.0
+            logger.info(f"Backfill #{activity_id} complete")
+        # CANCELLED (yielded to chat), REQUEUED or SKIPPED: not a failure
+
+    async def _backfill_failed(self, activity_id: int):
+        """Back off after a failed backfill so a failing row (or a stopped
+        llama-server) isn't retried every idle tick."""
+        try:
+            server_up = await asyncio.get_event_loop().run_in_executor(
+                None, self._analyzer.is_available
+            )
+        except Exception:
+            server_up = False
+        gave_up = False
+        if server_up:
+            attempts = self._backfill_failures.get(activity_id, 0) + 1
+            self._backfill_failures[activity_id] = attempts
+            gave_up = attempts >= BACKFILL_MAX_ATTEMPTS
+        # Doubled even when giving up on the row, so failures that hit every
+        # row still slow backfill down
+        self._backfill_backoff = min(
+            max(self._backfill_backoff * 2, BACKFILL_BACKOFF_START), BACKFILL_BACKOFF_MAX
+        )
+        if gave_up:
+            # Done with this row: the other rows needn't wait for it
+            self._backfill_resume_at = 0.0
+            logger.warning(f"Backfill #{activity_id} failed {BACKFILL_MAX_ATTEMPTS} times — "
+                           f"not retrying it until restart")
+            return
+        self._backfill_resume_at = time.monotonic() + self._backfill_backoff
+        logger.info(f"Backfill #{activity_id} failed"
+                    f"{'' if server_up else ' (llama-server unreachable)'} — "
+                    f"next backfill in {self._backfill_backoff:.0f}s")
 
     def stop(self):
         self._running = False
@@ -742,11 +865,12 @@ class AnalysisWorker:
         )
 
     def flush_queue(self):
-        """Drain all pending items from the analysis queue.
-        Called when user clears timeline to prevent stale items
-        from blocking fresh captures.
+        """Drop all pending analysis: the queue and captures re-queued after
+        chat pre-empted them. Called when user clears timeline to prevent
+        stale items from blocking fresh captures.
         """
-        flushed = 0
+        flushed = len(self._priority_items)
+        self._priority_items.clear()
         while not self._queue.empty():
             try:
                 self._queue.get_nowait()

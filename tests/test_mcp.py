@@ -247,6 +247,21 @@ class TestCaptureNow:
         assert data["status"] == "captured"
 
     @patch("urllib.request.urlopen")
+    @patch("urllib.request.Request")
+    def test_refusal_is_relayed(self, mock_request, mock_urlopen, mock_mcp_deps):
+        """Incognito / blocked app: the tool must not claim it captured."""
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(
+            {"status": "error", "message": "Incognito mode is on — nothing is captured."}
+        ).encode()
+        mock_urlopen.return_value.__enter__ = MagicMock(return_value=resp)
+        mock_urlopen.return_value.__exit__ = MagicMock(return_value=False)
+        from screenmind.mcp_server import capture_now
+        data = json.loads(capture_now())
+        assert data["status"] == "error"
+        assert "Incognito" in data["message"]
+
+    @patch("urllib.request.urlopen")
     def test_server_not_running(self, mock_urlopen, mock_mcp_deps):
         import urllib.error
         mock_urlopen.side_effect = urllib.error.URLError("refused")

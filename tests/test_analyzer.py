@@ -66,3 +66,88 @@ def test_normalize_confidence_clamping():
     record = ActivityRecord(confidence=0.0)
     normalized = analyzer._normalize(record)
     assert normalized.confidence == 0.0
+
+
+# ── Chat pre-emption ─────────────────────────────────────────────────────────
+
+import pytest
+from unittest.mock import patch
+from PIL import Image
+
+from screenmind.engine import llm_client
+
+
+def _connected_analyzer():
+    analyzer = GemmaAnalyzer()
+    analyzer._initialized = True  # Skip the llama-server health check
+    return analyzer
+
+
+@pytest.mark.parametrize("method, target", [
+    ("analyze_screenshot", "chat_with_images"),
+    ("analyze_screenshot_balanced", "chat_with_images"),
+    ("analyze_screenshot_fast", "chat"),
+])
+def test_cancellation_propagates_instead_of_failing(method, target):
+    """A cancelled analysis must reach the worker (which re-queues it), not be
+    stored as an "Analysis failed" record."""
+    analyzer = _connected_analyzer()
+    with patch.object(llm_client, target,
+                      side_effect=llm_client.InferenceCancelled("chat")) as call:
+        with pytest.raises(llm_client.InferenceCancelled):
+            getattr(analyzer, method)(image=Image.new("RGB", (32, 32)), cancellable=True)
+    # Fast mode must not retry once cancelled — that would take the GPU from chat
+    assert call.call_count == 1
+    assert call.call_args.kwargs["cancellable"] is True
+
+
+@pytest.mark.parametrize("method, target", [
+    ("analyze_screenshot", "chat_with_images"),
+    ("analyze_screenshot_balanced", "chat_with_images"),
+    ("analyze_screenshot_fast", "chat"),
+])
+def test_not_cancellable_by_default(method, target):
+    """Re-analysis from the dashboard is user-initiated: chat must not cancel it."""
+    analyzer = _connected_analyzer()
+    with patch.object(llm_client, target, return_value="{}") as call:
+        getattr(analyzer, method)(image=Image.new("RGB", (32, 32)))
+    assert call.call_args.kwargs["cancellable"] is False
+
+
+@pytest.mark.parametrize("method, target, calls", [
+    ("analyze_screenshot", "chat_with_images", 1),
+    ("analyze_screenshot_balanced", "chat_with_images", 1),
+    ("analyze_screenshot_fast", "chat", 1),  # The worker owns retries
+])
+def test_inference_errors_propagate(method, target, calls):
+    """Server errors reach the worker, which retries and marks the capture
+    failed (so it's backfilled) instead of storing "Analysis failed" as ok."""
+    import httpx
+    analyzer = _connected_analyzer()
+    with patch.object(llm_client, target, side_effect=httpx.ConnectError("refused")) as call:
+        with pytest.raises(httpx.ConnectError):
+            getattr(analyzer, method)(image=Image.new("RGB", (32, 32)))
+    assert call.call_count == calls
+
+
+@pytest.mark.parametrize("method, target", [
+    ("analyze_screenshot", "chat_with_images"),
+    ("analyze_screenshot_balanced", "chat_with_images"),
+    ("analyze_screenshot_fast", "chat"),
+])
+def test_unparseable_output_still_returns_a_record(method, target):
+    analyzer = _connected_analyzer()
+    with patch.object(llm_client, target, return_value="not json at all"):
+        record, regions = getattr(analyzer, method)(image=Image.new("RGB", (32, 32)), app_name_hint="Notepad")
+    assert record.app_name
+    assert isinstance(regions, list)
+
+
+def test_fast_mode_parse_error_is_not_an_inference_error():
+    """A parsing bug falls back to a record after one re-ask — it must not
+    propagate into the worker's retries (which would multiply GPU calls)."""
+    analyzer = _connected_analyzer()
+    with patch.object(llm_client, "chat", return_value='{"app_name": "X"}') as chat,          patch.object(GemmaAnalyzer, "_safe_parse_json", side_effect=KeyError("parser bug")):
+        record, regions = analyzer.analyze_screenshot_fast(image=Image.new("RGB", (32, 32)))
+    assert chat.call_count == 2
+    assert record.activity_summary == "Analysis failed"

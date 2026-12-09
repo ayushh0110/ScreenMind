@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import logging
 from pathlib import Path
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -11,7 +13,24 @@ from screenmind.api.dependencies import db
 from screenmind.api.serializers import add_display_fields
 from screenmind.storage.files import memo_wav_path
 
+logger = logging.getLogger("screenmind.api.routes.timeline")
+
 router = APIRouter(prefix="/api", tags=["timeline"])
+
+
+def _load_ocr_boxes(raw: Optional[str], activity_id: int) -> Optional[list]:
+    """A row's stored OCR boxes, or None if it has none or they can't be
+    read (re-analysis then drops them instead of failing)."""
+    if not raw:
+        return None
+    try:
+        boxes = json.loads(raw)
+    except ValueError:
+        boxes = None
+    if not isinstance(boxes, list):
+        logger.warning(f"Activity #{activity_id}: stored OCR boxes are unreadable — dropping them")
+        return None
+    return boxes
 
 
 @router.get("/timeline")
@@ -120,11 +139,27 @@ async def reanalyze_activity(activity_id: int):
 
         # Re-run Gemma analysis (respects analysis_mode setting)
         ocr_text = row["ocr_text"] or ""
+        ocr_boxes = _load_ocr_boxes(row["ocr_boxes"], activity_id)
         app_name = row["detected_app"] or None
         window_title = row["window_title"] or None
+        stored_url = row["active_url"]
+
+        # Same redaction as analysis_worker. Rows stored before the OCR boxes
+        # were filtered (or while the filter was off) get cleaned up here too.
+        # If the filter itself fails this raises, leaving the stored row as it
+        # was rather than wiping its text or overwriting it unfiltered.
+        from screenmind.workers.analysis_worker import _extract_all_urls
+        from screenmind.privacy.data_filter import (
+            active_redaction_types, redact_analysis, redact_extracted, redact_text,
+        )
+        redact_types = active_redaction_types(settings)
+        if redact_types is not None:
+            ocr_text, ocr_boxes = redact_extracted(ocr_text, ocr_boxes, redact_types,
+                                                   drop_on_error=False)
+            ocr_text = ocr_text or ""
+            stored_url = redact_text(stored_url, redact_types)
 
         # Extract URLs from OCR text (same as analysis_worker)
-        from screenmind.workers.analysis_worker import _extract_all_urls
         active_urls = _extract_all_urls(ocr_text) if ocr_text else []
 
         analyzer = GemmaAnalyzer()
@@ -152,11 +187,12 @@ async def reanalyze_activity(activity_id: int):
             raise HTTPException(status_code=504, detail="Re-analysis timed out (server unresponsive)")
 
 
+        if redact_types is not None:
+            record = redact_analysis(record, redact_types)
+
         # Organize text using layout regions (Gemma regions or OCR clustering)
         organized_text = ""
-        ocr_boxes_raw = row["ocr_boxes"]
-        if ocr_boxes_raw:
-            ocr_boxes = json.loads(ocr_boxes_raw)
+        if ocr_boxes:
             try:
                 screen_w, screen_h = img.size
                 regions = layout_regions if layout_regions else cluster_ocr_layout(ocr_boxes, screen_w, screen_h)
@@ -165,6 +201,8 @@ async def reanalyze_activity(activity_id: int):
                 )
             except Exception as e:
                 organized_text = ""  # Non-fatal — skip layout on error
+            if organized_text and redact_types is not None:
+                organized_text = redact_text(organized_text, redact_types)
 
         # Generate embedding for semantic search
         embedding = None
@@ -192,10 +230,10 @@ async def reanalyze_activity(activity_id: int):
             analysis=record,
             embedding=embedding,
             ocr_text=ocr_text,
-            ocr_boxes=ocr_boxes_raw,
+            ocr_boxes=json.dumps(ocr_boxes) if ocr_boxes else None,
             organized_text=organized_text,
             analysis_method="reanalyze",
-            active_url=active_urls[0] if active_urls else row["active_url"],
+            active_url=active_urls[0] if active_urls else stored_url,
         )
 
         return {

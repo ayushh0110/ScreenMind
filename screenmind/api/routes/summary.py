@@ -179,11 +179,8 @@ Activities:
 Write the summary:"""
 
     try:
-        from screenmind.engine.llm_client import _cancel_event
         summary_text = ""
         for attempt in range(3):
-            if _cancel_event.is_set():
-                raise ValueError("Inference cancelled")
             temp = 0.3 + (attempt * 0.1)
             summary_text = await asyncio.get_event_loop().run_in_executor(
                 None,
@@ -296,11 +293,8 @@ Activities:
 {acts_text}"""
 
     try:
-        from screenmind.engine.llm_client import _cancel_event
         standup = ""
         for attempt in range(3):
-            if _cancel_event.is_set():
-                raise ValueError("Inference cancelled")
             temp = 0.3 + (attempt * 0.1)
             standup = await asyncio.get_event_loop().run_in_executor(
                 None,

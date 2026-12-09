@@ -1,4 +1,7 @@
 """Comprehensive tests for capture and analysis workers."""
+import json
+import time
+
 import pytest
 import asyncio
 from datetime import datetime
@@ -8,6 +11,7 @@ from unittest.mock import MagicMock, patch, AsyncMock
 from PIL import Image
 
 from screenmind.workers.capture_worker import CaptureWorker, CaptureResult
+from screenmind.workers.analysis_worker import Outcome
 
 
 class TestCaptureWorker:
@@ -37,10 +41,10 @@ class TestCaptureWorker:
         assert "captures" in stats
         assert "skipped" in stats
 
-    def test_trigger_bookmark(self):
+    def test_request_bookmark(self):
         worker, _ = self._make_worker()
         assert worker._pending_bookmark is False
-        worker.trigger_bookmark()
+        assert worker.request_bookmark() is None
         assert worker._pending_bookmark is True
 
     def test_stop_sets_running_false(self):
@@ -104,9 +108,13 @@ class TestAnalysisWorkerStats:
         for i in range(5):
             queue.put_nowait(MagicMock())
 
+        # And captures re-queued after chat pre-empted them
+        worker._priority_items.extend([MagicMock(), MagicMock()])
+
         assert queue.qsize() == 5
         worker.flush_queue()
         assert queue.qsize() == 0
+        assert len(worker._priority_items) == 0
 
     def test_stats_keys(self):
         from screenmind.workers.analysis_worker import AnalysisWorker
@@ -261,13 +269,13 @@ class TestCaptureWorkerIncognito:
         worker._audio_worker.set_suspended.assert_called_with(True)
 
     def test_bookmark_refused_while_incognito(self, worker):
-        """Hotkey, dashboard, MCP and agents all go through trigger_bookmark()."""
+        """Hotkey, dashboard, MCP and agents all go through request_bookmark()."""
         worker.set_incognito(True)
-        assert worker.trigger_bookmark() is False
+        assert worker.request_bookmark() == "incognito"
         assert worker._pending_bookmark is False
 
     def test_turning_incognito_on_drops_queued_bookmark(self, worker):
-        assert worker.trigger_bookmark() is True
+        assert worker.request_bookmark() is None
         worker.set_incognito(True)
         assert worker._pending_bookmark is False
 
@@ -447,3 +455,479 @@ class TestCaptureThrottle:
         await run_with_ticking_title(35)  # under capture_interval
         # A check every 10s (3) — not one every 5s poll (7)
         assert worker._screen.grab.call_count - grabs == 3
+
+
+class TestAnalysisWorkerProcess:
+    """_process(): chat pre-emption and sensitive-data redaction."""
+
+    CARD = "4111 1111 1111 1111"          # Luhn-valid test number
+    KEY = "sk-abcdefghijklmnopqrstuvwxyz123456"
+    OCR_BOXES = [
+        {"box": [[10, 10], [300, 10], [300, 30], [10, 30]], "text": f"Card {CARD}", "conf": 0.9},
+        {"box": [[10, 40], [300, 40], [300, 60], [10, 60]], "text": "password: hunter22", "conf": 0.9},
+        {"box": [[10, 70], [300, 70], [300, 90], [10, 90]], "text": "Shopping cart", "conf": 0.9},
+    ]
+
+    @pytest.fixture
+    def worker_settings(self):
+        mock = MagicMock(
+            analysis_mode="fast",
+            sensitive_filter_enabled=True,
+            sensitive_filter_types="credit_card,ssn,api_key,jwt,password",
+            auto_bookmark=False,
+            defer_analysis=False,
+        )
+        with patch("screenmind.workers.analysis_worker.settings", mock), \
+             patch("screenmind.integrations.smart_notify.check_focus"):
+            yield mock
+
+    @pytest.fixture
+    def worker(self, db, worker_settings):
+        from screenmind.storage.models import ActivityRecord
+        from screenmind.workers.analysis_worker import AnalysisWorker
+
+        w = AnalysisWorker(queue=asyncio.Queue(maxsize=100), database=db)
+        w._embedder_available = False
+        w._dev_context = MagicMock()
+        w._dev_context.is_coding_activity.return_value = False
+        w._ocr = MagicMock(is_available=True)
+        w._ocr.extract_text_with_boxes.return_value = (
+            "\n".join(b["text"] for b in self.OCR_BOXES), [dict(b) for b in self.OCR_BOXES],
+        )
+        w._analyzer = MagicMock()
+        w._analyzer.analyze_screenshot_fast.return_value = (ActivityRecord(
+            app_name="Chrome",
+            activity_category="browsing",
+            activity_summary=f"Checking out with card {self.CARD}",
+            detailed_context=f"Config shows api_key = {self.KEY}",
+            visible_text_snippets=[f"Card {self.CARD}", "password: hunter22", "Shopping cart"],
+            scene_description="A checkout page",
+        ), [])
+        return w
+
+    @pytest.fixture
+    def capture(self, db, tmp_path):
+        from screenmind.storage.models import ScreenshotEntry
+
+        shot = tmp_path / "shot.jpg"
+        image = Image.new("RGB", (400, 200), "white")
+        image.save(shot)
+        activity_id = db.insert_activity(ScreenshotEntry(
+            timestamp=datetime.now(), screenshot_path=str(shot),
+            window_title="Checkout", detected_app_name="Chrome",
+            bookmarked=False, analyzed=False,
+        ))
+        return CaptureResult(
+            filepath=shot, timestamp=datetime.now(), window_title="Checkout",
+            app_name="Chrome", image=image, activity_id=activity_id,
+        )
+
+    def _stored_text(self, db, activity_id):
+        row = db.get_activity_by_id(activity_id)
+        return " ".join(str(row.get(k) or "") for k in (
+            "ocr_text", "ocr_boxes", "organized_text", "summary", "details",
+            "visible_text", "scene_description",
+        )), row
+
+    async def test_cancelled_analysis_is_requeued_not_failed(self, worker, capture, db):
+        from screenmind.engine.llm_client import InferenceCancelled
+
+        worker._analyzer.analyze_screenshot_fast.side_effect = InferenceCancelled("chat")
+        await worker._process(capture)
+
+        assert list(worker._priority_items) == [capture]
+        assert worker._errors == 0
+        row = db.get_activity_by_id(capture.activity_id)
+        assert row["status"] == "pending"
+        assert "failed" not in (row["summary"] or "").lower()
+        assert worker._analyzer.analyze_screenshot_fast.call_args.kwargs["cancellable"] is True
+
+    async def test_priority_item_is_processed_on_next_pass(self, worker, capture, db):
+        from screenmind.engine.llm_client import InferenceCancelled
+        from screenmind.storage.models import ActivityRecord
+
+        ok = (ActivityRecord(app_name="Chrome", activity_category="browsing",
+                             activity_summary="Shopping", scene_description="A page"), [])
+        worker._analyzer.analyze_screenshot_fast.side_effect = [InferenceCancelled("chat"), ok]
+        await worker._process(capture)
+        await worker._process(worker._priority_items.popleft())
+
+        row = db.get_activity_by_id(capture.activity_id)
+        assert row["status"] == "ok"
+        assert row["summary"] == "Shopping"
+
+    async def test_inference_error_marks_capture_failed(self, worker, capture, db):
+        """Failed rows are what backfill retries once the server is back."""
+        import httpx
+        worker._analyzer.analyze_screenshot_fast.side_effect = httpx.ConnectError("refused")
+        with patch("screenmind.workers.analysis_worker.asyncio.sleep", new=AsyncMock()):
+            await worker._process(capture)
+
+        row = db.get_activity_by_id(capture.activity_id)
+        assert row["status"] == "failed"
+        assert worker._analyzer.analyze_screenshot_fast.call_count == 3  # Worker retries
+        assert worker._errors == 1
+
+    async def test_failed_quality_retry_keeps_first_result(self, worker, capture, db):
+        import httpx
+        from screenmind.storage.models import ActivityRecord
+
+        incomplete = (ActivityRecord(app_name="Chrome", activity_category="other",
+                                     activity_summary="Shopping"), [])
+        worker._analyzer.analyze_screenshot_fast.side_effect = [incomplete, httpx.ConnectError("refused")]
+        with patch("screenmind.workers.analysis_worker.asyncio.sleep", new=AsyncMock()):
+            await worker._process(capture)
+
+        row = db.get_activity_by_id(capture.activity_id)
+        assert row["status"] == "ok"
+        assert row["summary"] == "Shopping"
+        assert worker._analyzer.analyze_screenshot_fast.call_count == 2  # No retry storm
+        assert worker._queue.qsize() == 0  # And no re-queue
+
+    async def test_rejected_request_is_not_retried(self, worker, capture, db):
+        """A 4xx (e.g. too large for the context) would fail the same way again."""
+        import httpx
+        request = httpx.Request("POST", "http://127.0.0.1:5809/v1/chat/completions")
+        rejected = httpx.HTTPStatusError("400", request=request,
+                                         response=httpx.Response(400, request=request))
+        worker._analyzer.analyze_screenshot_fast.side_effect = rejected
+        with patch("screenmind.workers.analysis_worker.asyncio.sleep", new=AsyncMock()):
+            outcome = await worker._process(capture)
+
+        assert outcome is Outcome.FAILED
+        assert worker._analyzer.analyze_screenshot_fast.call_count == 1
+        assert db.get_activity_by_id(capture.activity_id)["status"] == "failed"
+
+    async def test_server_error_is_retried(self, worker, capture, db):
+        import httpx
+        request = httpx.Request("POST", "http://127.0.0.1:5809/v1/chat/completions")
+        error = httpx.HTTPStatusError("503", request=request,
+                                      response=httpx.Response(503, request=request))
+        worker._analyzer.analyze_screenshot_fast.side_effect = error
+        with patch("screenmind.workers.analysis_worker.asyncio.sleep", new=AsyncMock()):
+            assert await worker._process(capture, attempts=2) is Outcome.FAILED
+        assert worker._analyzer.analyze_screenshot_fast.call_count == 2
+
+    async def test_outcomes(self, worker, capture, db):
+        from screenmind.engine.llm_client import InferenceCancelled
+
+        assert await worker._process(capture) is Outcome.OK
+        worker._analyzer.analyze_screenshot_fast.side_effect = InferenceCancelled("chat")
+        worker._app_cache.clear()
+        assert await worker._process(capture) is Outcome.CANCELLED
+        capture.filepath.unlink()
+        assert await worker._process(capture) is Outcome.SKIPPED
+
+    async def test_cancelled_quality_retry_keeps_first_result(self, worker, capture, db):
+        """Chat pre-empting the optional re-ask must not throw away a usable result."""
+        from screenmind.engine.llm_client import InferenceCancelled
+        from screenmind.storage.models import ActivityRecord
+
+        incomplete = (ActivityRecord(app_name="Chrome", activity_category="other",
+                                     activity_summary="Shopping"), [])
+        worker._analyzer.analyze_screenshot_fast.side_effect = [incomplete, InferenceCancelled("chat")]
+        with patch("screenmind.workers.analysis_worker.asyncio.sleep", new=AsyncMock()):
+            outcome = await worker._process(capture)
+
+        assert outcome is Outcome.OK
+        assert not worker._priority_items
+        assert db.get_activity_by_id(capture.activity_id)["summary"] == "Shopping"
+
+    async def test_card_split_across_ocr_boxes_never_stored(self, worker, capture, db):
+        worker._ocr.extract_text_with_boxes.return_value = ("4111 1111\n1111 1111", [
+            {"box": [[10, 10], [90, 10], [90, 30], [10, 30]], "text": "4111 1111", "conf": 0.9},
+            {"box": [[100, 10], [180, 10], [180, 30], [100, 30]], "text": "1111 1111", "conf": 0.9},
+        ])
+        await worker._process(capture)
+
+        stored, row = self._stored_text(db, capture.activity_id)
+        assert "1111" not in row["ocr_boxes"]
+        assert "1111" not in (row["organized_text"] or "")
+        assert "1111" not in row["ocr_text"]
+
+    async def test_secrets_redacted_everywhere_they_are_stored(self, worker, capture, db):
+        await worker._process(capture)
+
+        stored, row = self._stored_text(db, capture.activity_id)
+        assert row["status"] == "ok"
+        assert row["ocr_boxes"] and row["organized_text"]
+        for secret in ("4111", "hunter22", self.KEY):
+            assert secret not in stored
+        assert "[REDACTED:card]" in row["ocr_boxes"]
+        assert "[REDACTED:password]" in row["organized_text"]
+        assert "[REDACTED:card]" in row["summary"]
+        assert "[REDACTED:" in row["details"]
+        # Box geometry and harmless text are kept for search highlighting
+        boxes = json.loads(row["ocr_boxes"])
+        assert [b["box"] for b in boxes] == [b["box"] for b in self.OCR_BOXES]
+        assert boxes[2]["text"] == "Shopping cart"
+
+    async def test_cached_minor_tier_stays_redacted(self, worker, capture, db, tmp_path):
+        """The 'minor' tier reuses cached analysis with fresh OCR boxes."""
+        import imagehash
+        from screenmind.storage.models import ScreenshotEntry
+
+        capture.phash = imagehash.phash(capture.image)
+        await worker._process(capture)
+
+        second_id = db.insert_activity(ScreenshotEntry(
+            timestamp=datetime.now(), screenshot_path=str(capture.filepath),
+            window_title="Checkout", detected_app_name="Chrome",
+            bookmarked=False, analyzed=False,
+        ))
+        # Same window, pHash 5 bits away → "minor": OCR re-runs, Gemma doesn't
+        flipped = capture.phash.hash.copy()
+        flipped.flat[:5] = ~flipped.flat[:5]
+        second = CaptureResult(
+            filepath=capture.filepath, timestamp=datetime.now(), window_title="Checkout",
+            app_name="Chrome", image=capture.image, activity_id=second_id,
+            phash=imagehash.ImageHash(flipped),
+        )
+        await worker._process(second)
+
+        assert worker._analyzer.analyze_screenshot_fast.call_count == 1
+        stored, row = self._stored_text(db, second_id)
+        assert row["analysis_method"] == "cache:minor"
+        for secret in ("4111", "hunter22", self.KEY):
+            assert secret not in stored
+
+    async def test_cache_from_before_filter_was_enabled_is_not_reused(
+            self, worker, capture, db, worker_settings):
+        """An identical screen must not copy text cached while the filter was off."""
+        import imagehash
+        from screenmind.storage.models import ScreenshotEntry
+
+        capture.phash = imagehash.phash(capture.image)
+        worker_settings.sensitive_filter_enabled = False
+        await worker._process(capture)
+
+        worker_settings.sensitive_filter_enabled = True
+        second_id = db.insert_activity(ScreenshotEntry(
+            timestamp=datetime.now(), screenshot_path=str(capture.filepath),
+            window_title="Checkout", detected_app_name="Chrome",
+            bookmarked=False, analyzed=False,
+        ))
+        await worker._process(CaptureResult(
+            filepath=capture.filepath, timestamp=datetime.now(), window_title="Checkout",
+            app_name="Chrome", image=capture.image, activity_id=second_id,
+            phash=capture.phash,  # Identical frame
+        ))
+
+        stored, row = self._stored_text(db, second_id)
+        assert not row["analysis_method"].startswith("cache:")
+        for secret in ("4111", "hunter22", self.KEY):
+            assert secret not in stored
+
+    async def test_nothing_redacted_when_filter_off(self, worker, capture, db, worker_settings):
+        worker_settings.sensitive_filter_enabled = False
+        await worker._process(capture)
+
+        stored, _ = self._stored_text(db, capture.activity_id)
+        assert "4111" in stored and "hunter22" in stored
+
+    async def test_filter_error_fails_closed(self, worker, capture, db):
+        with patch("screenmind.privacy.data_filter.redact_ocr_boxes", side_effect=RuntimeError("boom")):
+            await worker._process(capture)
+
+        stored, row = self._stored_text(db, capture.activity_id)
+        assert row["ocr_text"] is None and row["ocr_boxes"] is None
+        assert "hunter22" not in stored
+
+
+class TestBackfillBackoff:
+    """A failing row (or a stopped llama-server) must not be retried every 2s."""
+
+    @pytest.fixture
+    def worker(self, db):
+        from screenmind.workers.analysis_worker import AnalysisWorker
+
+        w = AnalysisWorker(queue=asyncio.Queue(maxsize=100), database=db)
+        w._analyzer = MagicMock()
+        w._analyzer.is_available.return_value = True
+        self.outcome = {"value": Outcome.FAILED}
+
+        async def fake_process(capture, attempts=3):
+            outcome = self.outcome["value"]
+            if outcome in (Outcome.OK, Outcome.FAILED):  # What _process stores
+                db._get_conn().execute(
+                    "UPDATE activities SET status = ? WHERE id = ?",
+                    (outcome.value, capture.activity_id),
+                )
+                db._get_conn().commit()
+            return outcome
+        w._process = AsyncMock(side_effect=fake_process)
+        return w
+
+    def _add_row(self, db, tmp_path, name, seconds_ago=0):
+        from datetime import timedelta
+        from screenmind.storage.models import ScreenshotEntry
+
+        shot = tmp_path / f"{name}.jpg"
+        Image.new("RGB", (32, 32), "white").save(shot)
+        return db.insert_activity(ScreenshotEntry(
+            timestamp=datetime.now() - timedelta(seconds=seconds_ago),
+            screenshot_path=str(shot), window_title=name, detected_app_name="App",
+            bookmarked=False, analyzed=False,
+        ))
+
+    def _processed_ids(self, worker):
+        return [c.args[0].activity_id for c in worker._process.await_args_list]
+
+    async def test_failure_backs_off(self, worker, db, tmp_path):
+        self._add_row(db, tmp_path, "a")
+        await worker._backfill_skipped()
+        await worker._backfill_skipped()  # Within the back-off window
+        assert worker._process.await_count == 1
+        assert worker._backfill_backoff == 30
+
+    async def test_backoff_doubles_and_is_capped(self, worker, db, tmp_path):
+        self._add_row(db, tmp_path, "a")
+        worker._analyzer.is_available.return_value = False  # Never give up the row
+        delays = []
+        for _ in range(7):
+            worker._backfill_resume_at = 0  # Skip the wait
+            await worker._backfill_skipped()
+            delays.append(worker._backfill_backoff)
+        assert delays == [30, 60, 120, 240, 480, 600, 600]
+
+    async def test_row_given_up_after_repeated_failures_with_server_up(self, worker, db, tmp_path):
+        older = self._add_row(db, tmp_path, "older", seconds_ago=1)
+        newest = self._add_row(db, tmp_path, "newest")
+        for _ in range(4):
+            worker._backfill_resume_at = 0
+            await worker._backfill_skipped()
+        assert self._processed_ids(worker) == [newest, newest, newest, older]
+
+    async def test_failures_while_server_down_do_not_give_up_the_row(self, worker, db, tmp_path):
+        row = self._add_row(db, tmp_path, "a")
+        worker._analyzer.is_available.return_value = False
+        for _ in range(5):
+            worker._backfill_resume_at = 0
+            await worker._backfill_skipped()
+        assert self._processed_ids(worker) == [row] * 5
+        assert worker._backfill_failures == {}
+
+        # Server back: the row is analyzed and the back-off resets
+        self.outcome["value"] = Outcome.OK
+        worker._backfill_resume_at = 0
+        await worker._backfill_skipped()
+        assert worker._backfill_backoff == 0
+
+    async def test_success_resets_backoff_and_failure_count(self, worker, db, tmp_path):
+        row = self._add_row(db, tmp_path, "a")
+        await worker._backfill_skipped()
+        assert worker._backfill_failures == {row: 1}
+
+        self.outcome["value"] = Outcome.OK
+        worker._backfill_resume_at = 0
+        await worker._backfill_skipped()
+        assert worker._backfill_backoff == 0
+        assert worker._backfill_failures == {}
+        # Immediately ready for the next row
+        assert worker._backfill_resume_at <= time.monotonic()
+
+    @pytest.mark.parametrize("earlier_status", ["pending", "skipped", "failed"])
+    @pytest.mark.parametrize("outcome_name", ["CANCELLED", "REQUEUED", "SKIPPED"])
+    async def test_non_failures_do_not_count(self, worker, db, tmp_path, earlier_status, outcome_name):
+        """Yielding to chat is not a failure — even for a row that had
+        failed before, whose stored status is still 'failed' afterwards."""
+        from screenmind.storage.models import ActivityRecord
+
+        row = self._add_row(db, tmp_path, "a")
+        if earlier_status != "pending":
+            db.update_activity_analysis(row, ActivityRecord(), status=earlier_status)
+        self.outcome["value"] = Outcome[outcome_name]
+        await worker._backfill_skipped()
+        assert worker._backfill_backoff == 0
+        assert worker._backfill_failures == {}
+        worker._analyzer.is_available.assert_not_called()
+
+    async def test_backfill_makes_one_attempt_and_is_marked(self, worker, db, tmp_path):
+        """Back-off is the retry: the worker's own retries must not multiply it."""
+        self._add_row(db, tmp_path, "a")
+        await worker._backfill_skipped()
+        call = worker._process.await_args
+        assert call.kwargs["attempts"] == 1
+        assert call.args[0].backfill is True
+
+    async def test_giving_up_a_row_does_not_delay_the_others(self, worker, db, tmp_path):
+        from screenmind.workers.analysis_worker import BACKFILL_MAX_ATTEMPTS
+
+        older = self._add_row(db, tmp_path, "older", seconds_ago=1)
+        newest = self._add_row(db, tmp_path, "newest")
+        for _ in range(BACKFILL_MAX_ATTEMPTS):
+            worker._backfill_resume_at = 0
+            await worker._backfill_skipped()
+        assert worker._backfill_backoff == 120  # Level kept, for failures that hit every row
+        # Given up on newest: the very next pass goes on to older
+        await worker._backfill_skipped()
+        assert self._processed_ids(worker) == [newest] * BACKFILL_MAX_ATTEMPTS + [older]
+
+    async def test_backfill_resumed_after_chat_is_recorded(self, worker, db, tmp_path):
+        """A backfill pre-empted by chat finishes in the main loop: still one
+        attempt, and its failure still counts and backs off."""
+        row = self._add_row(db, tmp_path, "a")
+        worker._ensure_embedder = MagicMock()
+        worker._priority_items.append(CaptureResult(
+            filepath=tmp_path / "a.jpg", timestamp=datetime.now(), window_title="a",
+            app_name="App", activity_id=row, backfill=True,
+        ))
+
+        async def fail_and_stop(capture, attempts=3):
+            worker._running = False  # One item, then leave the loop
+            return Outcome.FAILED
+        worker._process.side_effect = fail_and_stop
+
+        await asyncio.wait_for(worker.run(), timeout=10)
+        assert worker._process.await_args.kwargs["attempts"] == 1
+        assert worker._backfill_failures == {row: 1}
+        assert worker._backfill_backoff == 30
+
+
+class TestBookmarkBlockedApps:
+    """Bookmark captures (hotkey, dashboard, MCP, agents) respect blocked apps."""
+
+    @pytest.fixture
+    def worker(self, tmp_path):
+        with patch("screenmind.config.Settings.save_runtime_overrides"):
+            w = CaptureWorker(queue=asyncio.Queue(maxsize=100))
+        w._screen = MagicMock()
+        w._screen.capture.return_value = (tmp_path / "shot.jpg", Image.new("RGB", (64, 64)))
+        w._a11y = MagicMock(is_available=False)
+        return w
+
+    @pytest.fixture
+    def window(self):
+        from screenmind.workers.capture_worker import settings as capture_settings
+        window = {"app": "1Password"}
+        with patch.object(capture_settings, "blocked_apps", "1Password"), \
+             patch("screenmind.workers.capture_worker.get_active_app_name", side_effect=lambda: window["app"]), \
+             patch("screenmind.workers.capture_worker.get_active_window_title", return_value="Vault"):
+            yield window
+
+    def test_refused_while_blocked_app_in_front(self, worker, window):
+        assert worker.request_bookmark() == "blocked_app"
+        assert worker._pending_bookmark is False
+
+    def test_allowed_for_other_apps(self, worker, window):
+        window["app"] = "Code"
+        assert worker.request_bookmark() is None
+        assert worker._pending_bookmark is True
+
+    def test_incognito_reported_first(self, worker, window):
+        worker.incognito = True
+        assert worker.request_bookmark() == "incognito"
+
+    async def test_skipped_if_blocked_app_comes_to_front_before_capture(self, worker, window):
+        window["app"] = "Code"
+        assert worker.request_bookmark() is None
+        window["app"] = "1Password"
+        await worker._do_bookmark_capture()
+        worker._screen.capture.assert_not_called()
+        assert worker._queue.qsize() == 0
+
+    async def test_captured_otherwise(self, worker, window):
+        window["app"] = "Code"
+        await worker._do_bookmark_capture()
+        worker._screen.capture.assert_called_once()
+        assert worker._queue.qsize() == 1

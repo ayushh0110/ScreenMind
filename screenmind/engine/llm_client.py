@@ -3,14 +3,17 @@ Unified LLM Client for ScreenMind
 Communicates with llama-server (llama.cpp) via OpenAI-compatible API.
 Supports text, vision (images), and audio input.
 
-Inference priority: chat can cancel in-flight analysis via cancel_current_inference().
-llama-server frees the GPU slot when the HTTP client disconnects.
+Inference priority: background screenshot analysis sends its requests with
+cancellable=True. Chat holds user_priority() while it answers: new
+cancellable requests wait to start, and cancel_current_inference() aborts the
+ones in flight. llama-server frees the GPU slot when the HTTP client disconnects.
 """
 
 import base64
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from typing import Optional, List
 
 import httpx
@@ -30,40 +33,89 @@ class InferenceCancelled(Exception):
     pass
 
 
-# ── Cancellation state ──────────────────────────────────────────────────────
-# _cancel_event: set by cancel_current_inference(), cleared at start of chat()
-# _active_client: the httpx.Client for the in-flight request (closed to abort)
-# _client_lock: protects only _active_client reference, never blocks requests
-_cancel_event = threading.Event()
-_active_client: Optional[httpx.Client] = None
-_client_lock = threading.Lock()
+# ── Inference priority ──────────────────────────────────────────────────────
+# Only requests sent with cancellable=True (background screenshot analysis) can
+# be cancelled. Meeting and voice memo transcription, summaries, agents and
+# chat itself never are: cancelling those would lose the user's data or answer.
+#
+# _state guards everything below:
+#   _active:           in-flight httpx.Client -> whether it is cancellable
+#   _cancelled:        in-flight clients closed by cancel_current_inference()
+#   _priority_holders: number of user_priority() blocks in progress
+#   _shutting_down:    set by begin_shutdown(); nothing waits on chat after it
+# Cancellation is tracked per request, so a later request can never clear
+# (or inherit) another request's cancellation.
+_state = threading.Condition()
+_active: dict = {}
+_cancelled: set = set()
+_priority_holders = 0
+_shutting_down = False
+
+# Longest a cancellable request waits for user_priority() holders to finish
+# before it starts anyway (a stuck holder must not stall analysis forever)
+PRIORITY_WAIT_MAX = 120.0
 
 
-def cancel_current_inference():
+def cancel_current_inference() -> bool:
     """
-    Cancel any in-flight inference request. Safe to call anytime.
+    Cancel in-flight cancellable (background analysis) requests. Safe to call anytime.
 
-    Sets the cancel flag and closes the active HTTP client, which causes
-    llama-server to free the GPU slot immediately. The caller (analysis worker)
-    will receive an InferenceCancelled or httpx exception and should re-queue.
+    Closes their HTTP clients, which makes llama-server free the GPU slot
+    immediately. The caller of each cancelled request (the analysis worker)
+    receives InferenceCancelled and re-queues its work. Requests that were not
+    sent as cancellable are left running.
 
-    Mainly beneficial for merged/accurate mode (~76s). In fast mode (~12s),
-    the analysis may finish before cancellation propagates.
+    Returns True if anything was cancelled.
     """
-    _cancel_event.set()
-    with _client_lock:
-        if _active_client:
-            try:
-                _active_client.close()
-            except Exception:
-                pass  # Already closed or errored — fine
-    logger.info("Inference cancelled (chat priority)")
+    with _state:
+        targets = [c for c, cancellable in _active.items() if cancellable and c not in _cancelled]
+        _cancelled.update(targets)
+    for client in targets:
+        try:
+            client.close()
+        except Exception:
+            pass  # Already closed or errored — fine
+    if targets:
+        logger.info(f"Cancelled {len(targets)} background analysis request(s)")
+    return bool(targets)
 
 
 def is_inference_active() -> bool:
-    """Check if an inference request is currently in-flight."""
-    with _client_lock:
-        return _active_client is not None
+    """Check if any inference request is currently in-flight."""
+    with _state:
+        return bool(_active)
+
+
+@contextmanager
+def user_priority():
+    """Give a user-facing request (chat) priority over background analysis.
+
+    While held, new cancellable requests wait before they start (up to
+    PRIORITY_WAIT_MAX). Call cancel_current_inference() inside the block to
+    also abort the ones already in flight.
+    """
+    global _priority_holders
+    with _state:
+        _priority_holders += 1
+    try:
+        yield
+    finally:
+        with _state:
+            _priority_holders -= 1
+            _state.notify_all()
+
+
+def begin_shutdown():
+    """Stop background analysis for shutdown. Cancellable requests in flight
+    are aborted, and new ones raise InferenceCancelled instead of starting on
+    a server that is about to be stopped. That includes requests waiting on
+    chat priority, which may never be released once the server thread is
+    gone. Non-cancellable requests (transcription, summaries) are left alone."""
+    global _shutting_down
+    with _state:
+        _shutting_down = True
+        _state.notify_all()
+    cancel_current_inference()
 
 
 def _base_url() -> str:
@@ -75,6 +127,7 @@ def chat(
     temperature: float = 0.1,
     max_tokens: int = 1024,
     timeout: float = INFERENCE_TIMEOUT,
+    cancellable: bool = False,
 ) -> str:
     """
     Send a chat completion request to llama-server.
@@ -87,15 +140,12 @@ def chat(
         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}},
     ]}]
 
-    Raises InferenceCancelled if cancel_current_inference() is called during request.
+    cancellable: background work that chat may pre-empt. Such a request waits
+    while user_priority() is held, and raises InferenceCancelled if
+    cancel_current_inference() aborts it or the app is shutting down.
+
     Returns the assistant's response text.
     """
-    global _active_client
-
-    # Clear cancel flag at start of every request — prevents stale cancellation
-    # from a previous cancel_current_inference() call that had nothing to cancel
-    _cancel_event.clear()
-
     url = f"{_base_url()}/v1/chat/completions"
     payload = {
         "messages": messages,
@@ -111,8 +161,20 @@ def chat(
 
     # Create a dedicated client for this request so it can be closed independently
     client = httpx.Client(timeout=timeout)
-    with _client_lock:
-        _active_client = client
+    with _state:
+        if cancellable and _priority_holders and not _shutting_down:
+            # Chat is answering — don't take the GPU slot from it
+            if not _state.wait_for(lambda: _priority_holders == 0 or _shutting_down,
+                                   timeout=PRIORITY_WAIT_MAX):
+                logger.info("Chat still running after %.0fs — starting analysis anyway", PRIORITY_WAIT_MAX)
+        # Checked under the same lock as begin_shutdown(): a request either
+        # registers before it (and is aborted by it) or is refused here
+        refused = cancellable and _shutting_down
+        if not refused:
+            _active[client] = cancellable
+    if refused:
+        client.close()
+        raise InferenceCancelled("Shutting down — background analysis not started")
 
     try:
         response = client.post(url, json=payload)
@@ -120,14 +182,15 @@ def chat(
         data = response.json()
         return data["choices"][0]["message"]["content"]
     except Exception as e:
-        # Check if this was a cancellation (flag set + connection error)
-        if _cancel_event.is_set():
-            raise InferenceCancelled("Inference cancelled for chat priority") from e
+        with _state:
+            was_cancelled = client in _cancelled
+        if was_cancelled:
+            raise InferenceCancelled("Inference cancelled (chat priority or shutdown)") from e
         raise
     finally:
-        with _client_lock:
-            if _active_client is client:
-                _active_client = None
+        with _state:
+            _active.pop(client, None)
+            _cancelled.discard(client)
         try:
             client.close()
         except Exception:
@@ -141,6 +204,7 @@ def chat_with_images(
     temperature: float = 0.1,
     max_tokens: int = 1024,
     timeout: float = INFERENCE_TIMEOUT,
+    cancellable: bool = False,
 ) -> str:
     """
     Chat with image inputs. Convenience wrapper for vision calls.
@@ -151,6 +215,7 @@ def chat_with_images(
         system: Optional system message
         temperature: Sampling temperature
         max_tokens: Max response tokens
+        cancellable: Background work chat may pre-empt (see chat())
     """
     content = [{"type": "text", "text": prompt}]
     for img_bytes in images:
@@ -165,7 +230,8 @@ def chat_with_images(
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": content})
 
-    return chat(messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
+    return chat(messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout,
+                cancellable=cancellable)
 
 
 def transcribe_audio(
