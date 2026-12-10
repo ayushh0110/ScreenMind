@@ -68,6 +68,28 @@ def test_normalize_confidence_clamping():
     assert normalized.confidence == 0.0
 
 
+def _fast_messages(llm_model):
+    from unittest.mock import patch
+    from PIL import Image
+    from screenmind.config import settings
+    from screenmind.engine import analyzer as mod
+    raw = '{"app_name": "Code", "activity_category": "coding", "activity_summary": "Editing", "detailed_context": "", "visible_text_snippets": [], "mood": "productive", "confidence": 0.9, "scene_description": "editor"}'
+    with patch.object(mod.llm_client, "is_available", return_value=True), \
+         patch.object(mod.llm_client, "chat", return_value=raw) as chat, \
+         patch.object(settings, "llm_model", llm_model):
+        GemmaAnalyzer().analyze_screenshot_fast(Image.new("RGB", (64, 64)))
+    return chat.call_args[1]["messages"]
+
+
+def test_fast_mode_keeps_think_prefill_for_llama_server():
+    assert _fast_messages(None)[-1]["role"] == "assistant"
+
+
+def test_fast_mode_skips_prefill_for_remote_model():
+    """Remote servers such as Gemini reject a trailing assistant prefill (400)."""
+    msgs = _fast_messages("gemini-4-hydrogen")
+    assert msgs[-1]["role"] == "user"
+    assert len(msgs) == 1
 # ── Chat pre-emption ─────────────────────────────────────────────────────────
 
 import pytest

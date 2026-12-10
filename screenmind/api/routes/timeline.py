@@ -75,6 +75,11 @@ async def _retranscribe_voice_memo(activity_id: int, wav_path: Path) -> dict:
     if not wav_path.exists():
         raise HTTPException(status_code=404, detail="Audio file not found")
     if not model_manager.is_audio_capable():
+        if model_manager.is_remote():
+            raise HTTPException(
+                status_code=409,
+                detail="The remote model is configured without audio (REMOTE_AUDIO=false).",
+            )
         active = model_manager.get_active_model() or "unknown"
         raise HTTPException(
             status_code=409,

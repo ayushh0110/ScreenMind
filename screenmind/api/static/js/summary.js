@@ -40,11 +40,7 @@ async function renderSummary(el) {
   const softLockHtml = `
     <div class="summary-locked-notice" id="summary-lock-notice"${_summaryModelReady ? ' style="display:none"' : ''}>
       <div class="summary-locked-icon">📝</div>
-      <div class="summary-locked-text">
-        <strong>Daily Summary needs Gemma 4 to generate.</strong><br>
-        <a href="#" onclick="openModelHub();return false" style="color:var(--accent)">Open Model Hub</a> to download a model.
-        Cached summaries from previous sessions are still shown below.
-      </div>
+      <div class="summary-locked-text" id="summary-lock-text">${_summaryLockText()}</div>
     </div>`;
 
   el.innerHTML = `
@@ -112,8 +108,25 @@ function refreshSummaryView() {
 
 // Enable Generate once the model is ready (e.g. an external server started
 // after this page was opened) and lock it again if the model goes away.
+// Lock notice text: remote mode shows the endpoint state, never download hints
+function _summaryLockText() {
+  if (typeof _modelState !== 'undefined' && _modelState.remote) {
+    const msg = _modelState.status === 'starting'
+      ? 'Checking remote endpoint...'
+      : (_modelState.message || 'Remote endpoint unreachable.');
+    return `<strong>Daily Summary needs the remote model (${escapeHtml(_modelState.activeModel || '')} at ${escapeHtml(_modelState.remoteHost)}).</strong><br>
+        ${escapeHtml(msg)}
+        Cached summaries from previous sessions are still shown below.`;
+  }
+  return `<strong>Daily Summary needs Gemma 4 to generate.</strong><br>
+        <a href="#" onclick="openModelHub();return false" style="color:var(--accent)">Open Model Hub</a> to download a model.
+        Cached summaries from previous sessions are still shown below.`;
+}
+
 function syncSummaryModelLock() {
   const ready = _modelState.status === 'ready';
+  const lockText = $('#summary-lock-text');
+  if (lockText && !ready) lockText.innerHTML = _summaryLockText();
   if (ready === _summaryModelReady) return;
   _summaryModelReady = ready;
   const notice = $('#summary-lock-notice');

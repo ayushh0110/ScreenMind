@@ -5,9 +5,24 @@ import sys
 
 from fastapi import APIRouter, Request
 
-from screenmind.config import settings
+from screenmind.config import settings, is_remote_mode
 
 router = APIRouter(prefix="/api", tags=["settings"])
+
+
+def _remote_fields() -> dict:
+    """Remote endpoint info for the dashboard. Never the key or base URL
+    (it may embed credentials) — only whether a key is set and the host."""
+    return {
+        "remote_enabled": is_remote_mode(settings),
+        "remote_api_key_set": bool(settings.remote_key),
+        "remote_host": settings.remote_host,
+        "remote_model": settings.remote_model,
+        "remote_reasoning_effort": settings.remote_reasoning_effort,
+        "remote_audio_model": settings.remote_audio_model,
+        "remote_vision": settings.remote_vision,
+        "remote_audio": settings.remote_audio,
+    }
 
 
 @router.get("/settings")
@@ -54,6 +69,7 @@ async def get_settings():
         "pause_hotkey": settings.pause_hotkey,
         "voice_hotkey": settings.voice_hotkey,
         "capture_active_monitor": settings.capture_active_monitor,
+        **_remote_fields(),
     }
 
 
@@ -107,6 +123,7 @@ async def update_settings(request: Request):
         "pause_hotkey": settings.pause_hotkey,
         "voice_hotkey": settings.voice_hotkey,
         "capture_active_monitor": settings.capture_active_monitor,
+        **_remote_fields(),
     }
 
 

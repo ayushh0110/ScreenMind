@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import List, Literal, Optional
 
 from pydantic_settings import BaseSettings
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, field_validator
 
 
 
@@ -92,7 +92,37 @@ _ALLOWED_OVERRIDES = {
     "setup_complete",
     "capture_paused",
     "settings_schema_version",
+    # Remote endpoint tuning only — never gemma_mode, remote_base_url or the key
+    "remote_model", "remote_reasoning_effort", "remote_audio_model",
+    "remote_vision", "remote_audio",
 }
+
+# Google's OpenAI-compatible Gemini endpoint (default for remote mode)
+GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+GEMINI_API_HOST = "generativelanguage.googleapis.com"
+
+
+def is_loopback_host(host: Optional[str]) -> bool:
+    """True for localhost and loopback IPs (127.0.0.0/8, ::1)."""
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    import ipaddress
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def is_remote_mode(s=None) -> bool:
+    """True when requests go to a remote OpenAI-compatible endpoint.
+
+    An equality check on purpose: tests patch settings with a bare MagicMock,
+    whose attributes are truthy but never equal to a string.
+    """
+    mode = getattr(s if s is not None else settings, "gemma_mode", None)
+    return mode == "remote" or mode == "api"
 
 # Version of the settings.json layout. Every write stamps this value; files
 # from older versions are migrated once on load (see _migrate_overrides).
@@ -194,10 +224,14 @@ class Settings(BaseSettings):
     )
 
     # ── Model ────────────────────────────────────────────────────────────
-    gemma_mode: Literal["local", "api"] = Field(
+    gemma_mode: Literal["local", "remote", "api"] = Field(
         default="local",
-        description="Legacy field, unused: all inference runs locally via llama-server. "
-                    "Kept so older .env files with GEMMA_MODE still load.",
+        description=(
+            "'local' for llama-server (default). 'remote' sends requests to an "
+            "OpenAI-compatible endpoint (REMOTE_BASE_URL) — screenshots, OCR text "
+            "and audio leave this machine. 'api' is the legacy name for remote "
+            "with Google's Gemini API."
+        ),
     )
     ollama_model: str = Field(
         default="gemma4:e2b",
@@ -223,10 +257,77 @@ class Settings(BaseSettings):
         default=5809,
         description="llama-server port",
     )
+    llm_model: Optional[str] = Field(
+        default=None,
+        description="Model name sent to an OpenAI-compatible server at LLAMA_SERVER_HOST "
+                    "(required by most remote servers, e.g. a proxy to Gemini). Unset for llama-server.",
+    )
+    llm_api_key: Optional[str] = Field(
+        default=None,
+        description="Bearer key for the server at LLAMA_SERVER_HOST, if it needs one",
+    )
     google_api_key: Optional[str] = Field(
         default=None,
-        description="Legacy field, unused (no cloud inference). Kept so older .env files still load.",
+        description="Google AI Studio API key (used for remote mode when REMOTE_API_KEY is unset)",
     )
+
+    # ── Remote model endpoint (opt-in, GEMMA_MODE=remote) ───────────────
+    # Routing and the key are env-only: they are not in _ALLOWED_OVERRIDES,
+    # so the dashboard can never turn remote on, redirect it, or store the key.
+    remote_base_url: Optional[str] = Field(
+        default=None,
+        description="OpenAI-compatible base URL (…/v1 or Gemini's …/openai/). Unset = Gemini API",
+    )
+    remote_api_key: Optional[str] = Field(
+        default=None,
+        description="Bearer key for the remote endpoint (falls back to GOOGLE_API_KEY)",
+    )
+    remote_model: str = Field(
+        default="gemini-4-neon",
+        description="Model name sent to the remote endpoint",
+    )
+    remote_reasoning_effort: Optional[Literal["minimal", "low", "medium", "high", "xhigh"]] = Field(
+        default=None,
+        description="Sent as reasoning_effort when set; unset = the model's default",
+    )
+    remote_audio_model: Optional[str] = Field(
+        default=None,
+        description="Model for audio transcription (unset = remote_model)",
+    )
+    remote_vision: bool = Field(default=True, description="Remote model accepts images")
+    remote_audio: bool = Field(default=True, description="Remote model accepts input_audio")
+
+    @field_validator("remote_reasoning_effort", "remote_audio_model", "remote_base_url",
+                     "remote_api_key", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, v):
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("remote_base_url")
+    @classmethod
+    def _check_remote_base_url(cls, v):
+        """Fail at startup, naming the variable, instead of at the first request."""
+        if v is None:
+            return v
+        from urllib.parse import urlsplit
+        parts = urlsplit(v)
+        if parts.username is not None or parts.password is not None:
+            # Don't echo the value: it holds a credential
+            raise ValueError("REMOTE_BASE_URL must not contain user:password@ - "
+                             "put the key in REMOTE_API_KEY instead")
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("REMOTE_BASE_URL must be an http(s) URL like "
+                             f"https://host/v1 or http://127.0.0.1:8080/v1, got {v!r}")
+        try:
+            parts.port
+        except ValueError:
+            raise ValueError(f"REMOTE_BASE_URL has an invalid port: {v!r}") from None
+        if parts.scheme == "http" and not is_loopback_host(parts.hostname):
+            raise ValueError("REMOTE_BASE_URL must use https:// for non-loopback hosts "
+                             f"(screenshots and the key would travel in cleartext), got {v!r}")
+        return v
 
     # ── Developer Context ────────────────────────────────────────────────
     workspace_dirs: str = Field(
@@ -421,6 +522,48 @@ class Settings(BaseSettings):
         if not self.meeting_apps:
             return []
         return [a.strip().lower() for a in self.meeting_apps.split(",") if a.strip()]
+
+    @property
+    def remote_chat_base(self) -> str:
+        """Remote base URL without a trailing slash (Gemini API when unset)."""
+        return (self.remote_base_url or GEMINI_OPENAI_BASE_URL).rstrip("/")
+
+    @property
+    def remote_is_gemini(self) -> bool:
+        """True when the remote endpoint is Google's Gemini API host."""
+        from urllib.parse import urlsplit
+        return urlsplit(self.remote_chat_base).hostname == GEMINI_API_HOST
+
+    @property
+    def remote_key(self) -> Optional[str]:
+        """Bearer key for the remote endpoint: REMOTE_API_KEY, else GOOGLE_API_KEY.
+
+        GOOGLE_API_KEY is only used for Google's own host, so a Google
+        credential never reaches a third-party gateway.
+        """
+        if self.remote_api_key:
+            return self.remote_api_key
+        if self.google_api_key and self.remote_is_gemini:
+            return self.google_api_key
+        return None
+
+    @property
+    def remote_is_loopback(self) -> bool:
+        """True when the remote endpoint is on this machine (127.0.0.1, ::1, localhost)."""
+        from urllib.parse import urlsplit
+        return is_loopback_host(urlsplit(self.remote_chat_base).hostname)
+
+    @property
+    def remote_host(self) -> str:
+        """host[:port] of the remote endpoint — safe to show, never credentials."""
+        from urllib.parse import urlsplit
+        parts = urlsplit(self.remote_chat_base)
+        host = parts.hostname or ""
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        return f"{host}:{port}" if port else host
 
     @property
     def num_gpu_layers(self) -> int:

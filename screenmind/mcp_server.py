@@ -475,8 +475,12 @@ def get_screenshot(activity_id: int) -> str:
 @mcp.resource("screenmind://status")
 def get_status() -> str:
     """Current ScreenMind system status and configuration."""
+    from screenmind.config import is_remote_mode
+    remote = is_remote_mode(settings)
     return json.dumps({
-        "model": settings.active_model,
+        "model": settings.remote_model if remote else settings.active_model,
+        "remote": remote,
+        **({"remote_host": settings.remote_host} if remote else {}),
         "capture_interval": settings.capture_interval,
         "performance_mode": settings.performance_mode,
         "analysis_mode": settings.analysis_mode,

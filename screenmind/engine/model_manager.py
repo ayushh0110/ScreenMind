@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from screenmind.config import settings
+from screenmind.config import settings, is_remote_mode
 
 logger = logging.getLogger("screenmind.engine.model_manager")
 
@@ -89,6 +89,18 @@ _external_server: bool = False
 _external_loading: bool = False  # external server answers /health with 503
 _external_model_name: Optional[str] = None  # model ID for non-listed models
 EXTERNAL_PROBE_INTERVAL = 10.0  # seconds between background external server probes
+
+# Remote endpoint state (GEMMA_MODE=remote) — kept current by the watcher so
+# status polls never wait on the network. "unknown" | "ok" | "unreachable" | "auth_error"
+_remote_status: str = "unknown"
+_remote_reason: str = ""  # short key-free cause of the last failure
+# States set from real chat failures that a 200 from /models doesn't disprove
+_CHAT_REPORTED_STATES = {"rate_limited", "not_found"}
+_remote_noted_at: float = 0.0       # when a chat last reported its outcome
+_remote_noted_model: Optional[str] = None  # REMOTE_MODEL at that time
+_remote_probe_warning: str = ""  # last "ok but…" probe note, logged once
+REMOTE_CHAT_STATE_TTL = 180.0  # a chat-reported error outlives a 200 probe this long
+REMOTE_PROBE_INTERVAL = 60.0  # seconds; GET <base>/models costs quota on some providers
 
 # Download state — single-flight + thread-safe reads/writes
 _download_lock = threading.Lock()      # guards the entire download→start lifecycle
@@ -239,6 +251,62 @@ def is_external_server() -> bool:
     return _external_server
 
 
+def is_remote() -> bool:
+    """True when inference goes to a remote endpoint, never llama-server."""
+    return is_remote_mode(settings)
+
+
+def _set_remote_status(state: str, reason: str = "") -> None:
+    """Cache the remote state and its reason; log when the state changes."""
+    global _remote_status, _remote_reason
+    if state != _remote_status:
+        if state == "ok":
+            logger.info(f"Remote model ready: {settings.remote_model} @ {settings.remote_host}")
+        else:
+            logger.warning(f"Remote model {state}: {settings.remote_model} @ {settings.remote_host}"
+                           + (f" ({reason})" if reason else ""))
+    _remote_status = state
+    _remote_reason = reason if state != "ok" else ""
+
+
+def refresh_remote_status() -> str:
+    """Probe the remote endpoint (GET <base>/models) and cache the result.
+
+    A probe that only says "reachable" doesn't clear an error that real
+    chat requests reported (rate limit, unknown model), because /models can
+    answer 200 while chat/completions fails. The next successful chat does.
+    """
+    global _remote_probe_warning
+    from screenmind.engine import llm_client
+    state, reason = llm_client.remote_probe_detail()
+    if state == "ok" and reason and reason != _remote_probe_warning:
+        logger.warning(f"Remote probe: {reason}")
+    _remote_probe_warning = reason if state == "ok" else ""
+    if (state == "ok" and _remote_status in _CHAT_REPORTED_STATES
+            and time.time() - _remote_noted_at < REMOTE_CHAT_STATE_TTL
+            and _remote_noted_model == settings.remote_model):
+        return _remote_status
+    _set_remote_status(state, reason)
+    return state
+
+
+def note_remote_result(state: Optional[str], reason: str = "") -> None:
+    """Record the outcome of a real remote chat request.
+
+    state None means success (status becomes "ok"). Other states:
+    "auth_error", "not_found", "rate_limited", "unreachable".
+    """
+    global _remote_noted_at, _remote_noted_model
+    _remote_noted_at = time.time()
+    _remote_noted_model = settings.remote_model
+    _set_remote_status(state or "ok", reason)
+
+
+def remote_auth_failed() -> bool:
+    """True after the remote endpoint rejected the key (probe or chat)."""
+    return is_remote() and _remote_status in ("auth_error", "no_key")
+
+
 def sync_external_server() -> bool:
     """
     Detect, adopt, refresh or drop an llama-server we didn't spawn.
@@ -251,6 +319,10 @@ def sync_external_server() -> bool:
     Returns whether an external server is in use.
     """
     global _external_server, _external_loading
+    if is_remote():
+        # No llama-server in remote mode — refresh the remote state instead
+        refresh_remote_status()
+        return False
     # Never block on start_server(): it holds the lock while our server boots
     if not _server_lock.acquire(blocking=False):
         return _external_server
@@ -281,7 +353,7 @@ def start_external_watcher() -> threading.Thread:
     restart — and status polls never wait on the network."""
     def _loop():
         while True:
-            time.sleep(EXTERNAL_PROBE_INTERVAL)
+            time.sleep(REMOTE_PROBE_INTERVAL if is_remote() else EXTERNAL_PROBE_INTERVAL)
             try:
                 sync_external_server()
             except Exception as e:
@@ -348,6 +420,8 @@ def _quant_for_hf_file(key: str, hf_file: str) -> str:
 
 def is_audio_capable(key: Optional[str] = None) -> bool:
     """Check if the given (or active) model supports audio input."""
+    if is_remote() and key is None:
+        return bool(settings.remote_audio)
     k = key or get_active_model() or settings.active_model
     info = get_model_info(k)
     return info.get("audio", False) if info else False
@@ -358,7 +432,10 @@ def get_active_capabilities() -> dict:
 
     For an external server running a model we don't recognise, both are
     None (unknown) — not the configured model's capabilities.
+    In remote mode they come from REMOTE_AUDIO / REMOTE_VISION.
     """
+    if is_remote():
+        return {"audio": bool(settings.remote_audio), "vision": bool(settings.remote_vision)}
     if _external_server and _external_model_name and not _owns_server():
         return {"audio": None, "vision": None}
     k = get_active_model() or settings.active_model
@@ -401,7 +478,7 @@ def list_models() -> list:
             for v in m.get("variants", [])
         ]
         status = "not_installed"
-        if m["key"] == _active_model_key and is_server_running():
+        if m["key"] == _active_model_key and is_server_running() and not is_remote():
             status = "active"
         elif is_model_downloaded(m["key"]):
             status = "downloaded"
@@ -563,6 +640,10 @@ def start_server(model_key: Optional[str] = None, timeout: int = 60, hf_file: st
         hf_file: if provided, use this file directly (avoids re-resolving from config)
     """
     global _server_process, _active_model_key
+
+    if is_remote():
+        logger.warning("Remote model mode — not starting llama-server")
+        return False
 
     key = model_key or settings.active_model
     info = get_model_info(key)
@@ -737,6 +818,9 @@ def switch_model(key: str) -> bool:
     info = get_model_info(key)
     if not info:
         return False
+    if is_remote():
+        logger.warning("Cannot switch models — remote model mode (GEMMA_MODE=remote)")
+        return False
     if _external_server:
         logger.warning("Cannot switch models — llama-server is managed externally")
         return False
@@ -794,6 +878,9 @@ def restart_server() -> bool:
     and prevents concurrent retries from racing each other.
     Sets transient 'starting' state so UI shows "Booting up..." instead of "error".
     """
+    if is_remote():
+        logger.warning("Cannot restart — remote model mode (GEMMA_MODE=remote)")
+        return False
     if _external_server:
         logger.warning("Cannot restart — llama-server is managed externally")
         return False
@@ -834,7 +921,10 @@ def is_server_running() -> bool:
 
     No network call: external state is kept current by sync_external_server()
     (startup + background watcher), so this is safe from async routes.
+    In remote mode: the cached result of the last remote probe.
     """
+    if is_remote():
+        return _remote_status == "ok"
     if _owns_server():
         return True
     return _external_server and not _external_loading
@@ -850,6 +940,9 @@ def get_model_status() -> dict:
       capabilities: {audio: bool, vision: bool}
       download: dict | None  (download state if active)
     """
+    if is_remote():
+        return _remote_model_status()
+
     dl = get_download_state()
     active = get_active_model() or settings.active_model
     caps = get_active_capabilities()
@@ -937,6 +1030,43 @@ def get_model_status() -> dict:
     }
 
 
+_REMOTE_MESSAGES = {
+    "unknown": "Checking remote endpoint...",
+    "unreachable": "Remote endpoint unreachable. Check REMOTE_BASE_URL and your network.",
+    "auth_error": "Remote endpoint rejected the API key (REMOTE_API_KEY / GOOGLE_API_KEY).",
+    "no_key": "No API key: set GOOGLE_API_KEY or REMOTE_API_KEY.",
+    "not_found": "Remote model not found. Check REMOTE_MODEL and REMOTE_BASE_URL.",
+    "rate_limited": "Remote endpoint is rate limiting requests or the quota is used up.",
+}
+
+
+def remote_message() -> str:
+    """User-facing text for the current remote state, with the cause."""
+    msg = _REMOTE_MESSAGES.get(_remote_status, "Remote endpoint unavailable.")
+    return f"{msg} ({_remote_reason})" if _remote_reason else msg
+
+
+def _remote_model_status() -> dict:
+    """Status for remote mode: no download, no disk check, no network call.
+    Shows host only — never the base URL's credentials or the key."""
+    ready = _remote_status == "ok"
+    status = {
+        "status": "ready" if ready else ("starting" if _remote_status == "unknown" else "error"),
+        "active_model": settings.remote_model,
+        "model_downloaded": True,
+        "remote": True,
+        "remote_model": settings.remote_model,
+        "remote_host": settings.remote_host,
+        "external": False,
+        "external_model": None,
+        "capabilities": get_active_capabilities(),
+        "download": None,
+    }
+    if not ready:
+        status["message"] = remote_message()
+    return status
+
+
 def _check_model_disk_space(key: str, quant: str = None) -> bool:
     """Check disk space before model download. Returns True if enough space."""
     info = get_model_info(key)
@@ -989,6 +1119,9 @@ def download_and_start(key: str, quant: str = None) -> bool:
     Updates download state through: downloading → starting → ready/error.
     On failure, leaves error state sticky so the retry screen shows.
     """
+    if is_remote():
+        logger.warning(f"Not downloading {key} — remote model mode (GEMMA_MODE=remote)")
+        return False
     if not _download_lock.acquire(blocking=False):
         logger.warning(f"Lifecycle already in progress, rejecting {key}")
         return False

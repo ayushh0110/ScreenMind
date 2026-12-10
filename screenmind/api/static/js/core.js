@@ -73,6 +73,7 @@ async function _checkAuth() {
       _dashboardLocked = true;
       document.getElementById('welcome-screen').style.display = 'flex';
       document.getElementById('app').style.display = 'none';
+      _syncWelcomePrivacy();
       setTimeout(function() { document.getElementById('setup-pin').focus(); }, 100);
       return;
     }
@@ -82,6 +83,18 @@ async function _checkAuth() {
       document.getElementById('app').style.display = 'none';
       // Delay focus to ensure element is visible and painted
       setTimeout(function() { document.getElementById('pin-input').focus(); }, 100);
+    }
+  } catch(e) {}
+}
+
+// First-run text must not promise "100% local" while remote mode is on
+async function _syncWelcomePrivacy() {
+  try {
+    var s = await (await fetch('/api/status')).json();
+    var el = document.getElementById('welcome-privacy');
+    if (el && s.model && s.model.remote) {
+      el.textContent = 'Your AI-powered screen activity journal. Remote model mode is on: '
+        + 'screenshots, OCR text and audio leave this device (' + (s.model.remote_host || 'remote') + ').';
     }
   } catch(e) {}
 }
@@ -443,6 +456,15 @@ async function pollStatus() {
       _modelState.message = s.model.message || '';
       _modelState.externalModel = s.model.external_model || null;
       _modelState.external = !!s.model.external;
+      _modelState.remote = !!s.model.remote;
+      _modelState.remoteHost = s.model.remote_host || '';
+      const remoteEl = $('#remote-indicator');
+      if (remoteEl) {
+        remoteEl.hidden = !_modelState.remote;
+        remoteEl.textContent = _modelState.remote
+          ? '⚠ Remote model: data leaves this device (' + _modelState.remoteHost + ')'
+          : '';
+      }
       if (s.model.capabilities) _modelState.capabilities = s.model.capabilities;
 
       if (prev !== 'ready' && _modelState.status === 'ready') {
@@ -497,9 +519,12 @@ const _modelState = {
   models: [],
   capabilities: null,  // null until first poll — prevents false audio warnings
   external: false,     // llama-server was started outside ScreenMind
+  remote: false,       // GEMMA_MODE=remote: requests go to a remote endpoint
+  remoteHost: '',
 };
 
 const _EXTERNAL_SWITCH_HINT = 'llama-server is running outside ScreenMind — stop it to switch models here';
+const _REMOTE_MODEL_HINT = 'Remote model mode (GEMMA_MODE=remote) — set GEMMA_MODE=local and restart to use local models';
 
 // POST to a model lifecycle endpoint; throws with the server's error message
 async function _modelPost(url, body) {
@@ -586,6 +611,21 @@ async function _renderModelHubCards() {
       </div>`;
   }
 
+  // Remote endpoint card (GEMMA_MODE=remote) — local models are not used
+  if (_modelState.remote) {
+    externalCard = `
+      <div class="mh-card" style="border:1px solid rgba(251,191,36,0.4);background:rgba(251,191,36,0.06);animation-delay:0s">
+        <div class="mh-card-top">
+          <div class="mh-card-info">
+            <div class="mh-card-name">⚠️ ${escapeHtml(_modelState.activeModel || 'Remote model')}
+              <span class="mh-badge" style="background:rgba(251,191,36,0.2);color:#fbbf24">Remote</span>
+            </div>
+            <div class="mh-card-meta" style="color:#fbbf24">Remote model at ${escapeHtml(_modelState.remoteHost)}: screenshots, OCR text and audio leave this device. Set GEMMA_MODE=local and restart to use the local models below.</div>
+          </div>
+        </div>
+      </div>`;
+  }
+
   container.innerHTML = externalCard + _modelState.models.map((m, i) => {
     const isDownloading = isLifecycleActive && _modelState.download && _modelState.download.model === m.key;
 
@@ -607,6 +647,8 @@ async function _renderModelHubCards() {
         vAction = '<button class="mh-action-btn" disabled>Busy</button>';
       } else if (isThisActive) {
         vAction = '';  // No action for active variant
+      } else if (_modelState.remote) {
+        vAction = `<button class="mh-action-btn" disabled title="${_REMOTE_MODEL_HINT}">${isThisDownloaded ? 'Switch' : 'Download'}</button>`;
       } else if (isThisDownloaded && _modelState.external) {
         vAction = `<button class="mh-action-btn" disabled title="${_EXTERNAL_SWITCH_HINT}">Switch</button>`;
       } else if (isThisDownloaded) {
@@ -705,6 +747,9 @@ function _updateModelHubFooter() {
     if (st.externalModel) {
       dot.className = 'mh-footer-dot mh-dot-starting';
       text.innerHTML = 'Running \u00b7 ' + escapeHtml(st.externalModel) + ' (external)';
+    } else if (st.remote) {
+      dot.className = 'mh-footer-dot mh-dot-ready';
+      text.innerHTML = 'Running \u00b7 ' + escapeHtml(st.activeModel || 'remote') + ' (remote: ' + escapeHtml(st.remoteHost) + ')';
     } else {
       const info = st.models.find(m => m.key === st.activeModel);
       const name = info ? info.name : (st.activeModel || 'Unknown');
@@ -713,10 +758,11 @@ function _updateModelHubFooter() {
     }
   } else if (st.status === 'starting') {
     dot.className = 'mh-footer-dot mh-dot-starting';
-    text.innerHTML = st.external ? 'External server loading a model...' : 'Starting server...';
+    text.innerHTML = st.remote ? 'Checking remote endpoint...' : (st.external ? 'External server loading a model...' : 'Starting server...');
   } else if (st.status === 'error') {
     dot.className = 'mh-footer-dot mh-dot-error';
-    text.innerHTML = 'Server stopped \u00b7 <a onclick="retryModelStart()">Retry</a>';
+    text.innerHTML = (st.remote ? escapeHtml(st.message || 'Remote endpoint unreachable') : 'Server stopped')
+      + ' \u00b7 <a onclick="retryModelStart()">Retry</a>';
   } else if (st.status === 'downloading') {
     dot.className = 'mh-footer-dot mh-dot-download';
     text.innerHTML = 'Downloading...';
@@ -817,7 +863,7 @@ function _confirmAudioLoss(key) {
 
 
 window.retryModelStart = async function() {
-  showToast('Retrying server start...', 'info');
+  showToast(_modelState.remote ? 'Checking remote endpoint...' : 'Retrying server start...', 'info');
   try { await _modelPost('/api/models/restart'); } catch (e) { showToast('Retry failed: ' + e.message, 'warning'); }
   pollStatus();
 };

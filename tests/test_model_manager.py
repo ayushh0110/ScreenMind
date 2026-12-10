@@ -701,3 +701,73 @@ class TestExternalServer:
         start.assert_not_called()
         assert model_manager.get_download_state()["active"] is False
         assert model_manager.get_model_status()["status"] == "ready"
+
+
+# ── Remote endpoint (opt-in, GEMMA_MODE=remote) ──────────────────────
+
+@pytest.fixture
+def remote_state(external_state):
+    """Remote mode on a fresh model_manager; settings is a MagicMock."""
+    saved = model_manager._remote_status
+    model_manager._remote_status = "unknown"
+    s = external_state
+    s.gemma_mode = "remote"
+    s.remote_model = "gemini-4-neon"
+    s.remote_host = "127.0.0.1:8787"
+    s.remote_vision = True
+    s.remote_audio = False
+    yield s
+    model_manager._remote_status = saved
+
+
+class TestRemoteMode:
+    def test_magicmock_settings_are_not_remote(self, external_state):
+        """Existing tests patch settings with a bare MagicMock — never remote."""
+        assert model_manager.is_remote() is False
+
+    def test_sync_probes_remote_not_llama(self, remote_state):
+        with patch("screenmind.engine.llm_client.remote_probe_detail", return_value=("ok", "")) as probe, \
+             patch("httpx.get", side_effect=AssertionError("llama probe")):
+            assert model_manager.sync_external_server() is False
+        probe.assert_called_once()
+        assert model_manager.is_server_running() is True
+
+    def test_status_ready_shows_remote_model(self, remote_state):
+        model_manager._remote_status = "ok"
+        with patch("httpx.get", side_effect=AssertionError("network call")), \
+             patch.object(model_manager, "is_model_downloaded", side_effect=AssertionError("disk")):
+            st = model_manager.get_model_status()
+        assert st["status"] == "ready"
+        assert st["remote"] is True
+        assert st["active_model"] == "gemini-4-neon"
+        assert st["remote_host"] == "127.0.0.1:8787"
+        assert st["model_downloaded"] is True
+        assert st["capabilities"] == {"audio": False, "vision": True}
+        assert "key" not in " ".join(st.keys())
+
+    @pytest.mark.parametrize("state,msg", [("unreachable", "unreachable"), ("auth_error", "key")])
+    def test_status_error_when_unreachable(self, remote_state, state, msg):
+        model_manager._remote_status = state
+        st = model_manager.get_model_status()
+        assert st["status"] == "error"
+        assert msg in st["message"]
+        assert model_manager.is_server_running() is False
+
+    def test_capabilities_from_settings(self, remote_state):
+        assert model_manager.is_audio_capable() is False
+        remote_state.remote_audio = True
+        assert model_manager.is_audio_capable() is True
+
+    def test_never_starts_llama_server(self, remote_state):
+        with patch.object(model_manager.subprocess, "Popen", side_effect=AssertionError("spawn")):
+            assert model_manager.start_server("gemma-4-e2b") is False
+        with patch.object(model_manager, "start_server") as start:
+            assert model_manager.switch_model("gemma-4-e4b") is False
+            assert model_manager.restart_server() is False
+            assert model_manager.download_and_start("gemma-4-e4b") is False
+        start.assert_not_called()
+
+    def test_no_catalog_model_shown_active(self, remote_state):
+        model_manager._remote_status = "ok"
+        model_manager._active_model_key = "gemma-4-e2b"
+        assert all(m["status"] != "active" for m in model_manager.list_models())

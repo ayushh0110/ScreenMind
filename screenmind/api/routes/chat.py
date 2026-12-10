@@ -52,8 +52,10 @@ def _build_timeline_context(primary, top, sources, send_progress):
         timeline_context = f"[Screen \u2014 {primary.get('app_name', 'Unknown')}]\n{screen_text}"
         screenshot_path = primary.get("screenshot_path")
     else:
+        from screenmind.engine import llm_client as _llm
         img_path = primary.get("screenshot_path")
-        if img_path and Path(img_path).exists():
+        # REMOTE_VISION=false: never send the screenshot
+        if img_path and Path(img_path).exists() and _llm.images_allowed():
             progress.append(send_progress("\ud83d\udcf7 Loading screenshot..."))
             timeline_context = "vision"
             screenshot_path = img_path
@@ -454,10 +456,10 @@ async def chat_with_memory(request: Request):
 
         # ── Step 4: Gemma call ────────────────────────────────────
 
-        # Pre-empt: cancel in-flight analysis so chat gets the GPU immediately.
-        # (New analysis requests already wait — see generate_with_priority below.
-        # Transcription, summaries and agents are never cancelled.)
-        if _llm.is_inference_active():
+        # Pre-empt: cancel any in-flight analysis so chat gets GPU immediately.
+        # Only for llama-server: a remote endpoint has no single slot to free,
+        # and cancelling there wastes a (possibly billed) request.
+        if _llm.has_slot_endpoint() and _llm.is_inference_active():
             _llm.cancel_current_inference()
             yield send_progress("⏳ Waiting for GPU...")
             # Poll llama-server /slots until the slot is free (or timeout)
@@ -483,6 +485,8 @@ async def chat_with_memory(request: Request):
         yield send_progress(f"🤖 {'Analyzing screenshot...' if timeline_context == 'vision' else 'Analyzing...' if timeline_context else 'Thinking...'}")
 
         answer = ""
+        last_err = None  # last model error, shown instead of an empty answer
+        can_send_image = _llm.images_allowed()
         try:
             response_text = await asyncio.get_event_loop().run_in_executor(
                 None,
@@ -509,10 +513,12 @@ async def chat_with_memory(request: Request):
                             max_tokens=1024,
                         ),
                     )
-                except Exception:
-                    pass
+                except Exception as e_retry:
+                    last_err = e_retry
+                    logger.warning(f"Chat retry failed: {e_retry}")
 
-                if not answer.strip() and screenshot_path and Path(screenshot_path).exists():
+                if (not answer.strip() and screenshot_path and Path(screenshot_path).exists()
+                        and can_send_image and not isinstance(last_err, _llm.RemoteModelError)):
                     logger.info("Still empty after retry — falling back to vision...")
                     yield send_progress("📷 Trying screenshot fallback...")
                     mode = "vision"
@@ -536,11 +542,17 @@ async def chat_with_memory(request: Request):
                                 max_tokens=1024,
                             ),
                         )
-                    except Exception:
-                        pass
+                    except Exception as e_vis:
+                        last_err = e_vis
+                        logger.warning(f"Chat vision fallback failed: {e_vis}")
+
+            if not answer.strip() and last_err is not None:
+                answer = f"Sorry, the model failed: {str(last_err)[:200]}"
 
         except Exception as e:
-            if timeline_context and screenshot_path and Path(screenshot_path).exists():
+            # A remote error (429, 401, ...) would fail again: don't also upload the screenshot
+            if (timeline_context and screenshot_path and Path(screenshot_path).exists()
+                    and can_send_image and not isinstance(e, _llm.RemoteModelError)):
                 yield send_progress("📷 Trying screenshot fallback...")
                 mode = "vision"
                 try:

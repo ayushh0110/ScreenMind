@@ -361,6 +361,8 @@ async function loadModels() {
           vAction = '<button class="btn-sm" disabled style="opacity:0.4">Busy</button>';
         } else if (isThisActive) {
           vAction = '';
+        } else if (typeof _modelState !== 'undefined' && _modelState.remote) {
+          vAction = `<button class="btn-sm" disabled style="opacity:0.4" title="${_REMOTE_MODEL_HINT}">${isThisDownloaded ? 'Switch' : 'Download'}</button>`;
         } else if (isThisDownloaded && _modelState.external) {
           vAction = `<button class="btn-sm" disabled style="opacity:0.4" title="${_EXTERNAL_SWITCH_HINT}">Switch</button>`;
         } else if (isThisDownloaded) {

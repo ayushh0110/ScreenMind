@@ -42,6 +42,14 @@ def _agent_path(base, name: str, ext: str = ""):
     return path
 
 
+def _agent_path(base, name: str, ext: str = ""):
+    """Return base/name+ext, rejecting names that escape base (e.g. '..')."""
+    path = base / f"{name}{ext}"
+    if not path.resolve().is_relative_to(base.resolve()) or path.resolve() == base.resolve():
+        raise HTTPException(status_code=400, detail="Invalid agent name")
+    return path
+
+
 @router.get("")
 async def list_agents():
     """List all installed agents with metadata."""

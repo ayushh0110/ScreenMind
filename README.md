@@ -76,7 +76,7 @@
 
 ### 🔒 Privacy & Security
 
-- **100% Local** — All data stays on your machine. No telemetry. Ever. The network is only used to download llama-server and models, and for integrations you turn on.
+- **100% Local** — All data stays on your machine. No telemetry. Ever. The network is only used to download llama-server and models, and for integrations you turn on. The opt-in remote model mode (off by default) is the only exception.
 - **Sensitive Data Filter** — Auto-redacts credit cards, SSNs, API keys, passwords before storage.
 - **Encryption at Rest** — AES encryption for screenshots (Fernet, key in the OS keyring).
 - **Dashboard PIN Lock** — Salted PBKDF2 PIN, session-based auth with configurable auto-lock timeout.
@@ -283,6 +283,51 @@ cp .env.example .env
 ```
 
 Or configure everything from the **Settings** tab in the dashboard.
+
+</details>
+
+<details>
+<summary><b>Remote model (opt-in)</b> — for machines without a GPU</summary>
+
+<br>
+
+> **Privacy warning:** in remote mode, screenshots, OCR text and audio **leave your machine** and go to the endpoint you configure. Don't use it on a work machine whose screen may show confidential data unless you are allowed to. Local mode stays the default.
+
+Gemma 4 on a CPU-only machine can take 10+ seconds per reply. If you accept that your data leaves the machine, ScreenMind can send requests to any OpenAI-compatible endpoint instead of llama-server. Remote mode never downloads, installs or starts llama-server, and doesn't need a GGUF.
+
+**Gemini API:**
+
+```bash
+GEMMA_MODE=remote
+GOOGLE_API_KEY=your-gemini-key   # base URL defaults to https://generativelanguage.googleapis.com/v1beta/openai/
+REMOTE_MODEL=gemini-4-neon
+REMOTE_REASONING_EFFORT=low
+```
+
+The Gemini models may not have a free tier, so continuous screenshot analysis may need a billed key.
+
+**Any OpenAI-compatible gateway:**
+
+```bash
+GEMMA_MODE=remote
+REMOTE_BASE_URL=https://your-gateway.example/v1
+REMOTE_API_KEY=your-gateway-key
+REMOTE_MODEL=your-model-name
+```
+
+**Which reasoning effort?** Gemini 4 models always think, and the thinking counts against the reply length. A screenshot analysis in `fast` mode gets only 500 tokens. Start with `REMOTE_REASONING_EFFORT=low`: it is fast, cheap and leaves room for the JSON reply. Use `medium` for better chat and summary answers. Use `high` or `xhigh` (Neon and Hydrogen only) only when you need it, because they are slower and cost more. Leave it unset to use the model's default.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `GEMMA_MODE` | `local` | `remote` (or legacy `api`) turns on the remote endpoint |
+| `REMOTE_BASE_URL` | Gemini API | OpenAI-compatible base URL; ScreenMind appends `/chat/completions` and `/models`. Must be `https://`, except for loopback hosts (`127.0.0.1`, `::1`, `localhost`); no `user:password@` |
+| `REMOTE_API_KEY` | *(none)* | Bearer key; falls back to `GOOGLE_API_KEY` only for Google's Gemini API host |
+| `REMOTE_MODEL` | `gemini-4-neon` | Model name sent with each request |
+| `REMOTE_REASONING_EFFORT` | *(unset)* | `minimal` / `low` / `medium` / `high` / `xhigh`, sent as `reasoning_effort` |
+| `REMOTE_AUDIO_MODEL` | *(REMOTE_MODEL)* | Model used for voice memos and meeting transcription |
+| `REMOTE_VISION` / `REMOTE_AUDIO` | `true` | Whether the remote model accepts images / `input_audio` (wav) |
+
+`GEMMA_MODE`, `REMOTE_BASE_URL` and the key can only be set by environment or `.env`. The dashboard can't turn remote mode on or redirect it, and it never shows the key. It only shows the host. While remote mode is on, the sidebar says that data leaves this device. 408, 429 and 5xx errors are retried up to 3 times, honouring `Retry-After`. Incognito mode and blocked apps work as usual, because nothing is captured in the first place.
 
 </details>
 

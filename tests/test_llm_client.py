@@ -409,3 +409,227 @@ class TestHealthCheck:
         mock_get.return_value = MagicMock(status_code=503)
         status = get_server_status()
         assert status["status"] == "error"
+
+
+class TestRemoteOpenAICompatibleServer:
+    """LLAMA_SERVER_HOST may point at a remote OpenAI-compatible server (e.g. a
+    local proxy to Gemini). Such servers need a model name, and may need a key."""
+
+    def _post(self, mock_client_cls):
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"choices": [{"message": {"content": "ok"}}]}
+        mock_resp.raise_for_status = MagicMock()
+        mock_client_cls.return_value.post.return_value = mock_resp
+        return mock_client_cls.return_value.post
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_no_model_or_auth_by_default(self, mock_client_cls):
+        post = self._post(mock_client_cls)
+        chat([{"role": "user", "content": "hi"}])
+        assert "model" not in post.call_args[1]["json"]
+        assert "Authorization" not in (post.call_args[1].get("headers") or {})
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_sends_configured_model(self, mock_client_cls):
+        from screenmind.config import settings
+        post = self._post(mock_client_cls)
+        with patch.object(settings, "llm_model", "gemini-4-hydrogen"):
+            chat([{"role": "user", "content": "hi"}])
+        assert post.call_args[1]["json"]["model"] == "gemini-4-hydrogen"
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_sends_bearer_key_when_set(self, mock_client_cls):
+        from screenmind.config import settings
+        post = self._post(mock_client_cls)
+        with patch.object(settings, "llm_api_key", "k-123"):
+            chat([{"role": "user", "content": "hi"}])
+        assert post.call_args[1]["headers"]["Authorization"] == "Bearer k-123"
+
+
+# ── Remote OpenAI-compatible endpoint (opt-in) ─────────────────────────
+
+import screenmind.engine.llm_client as llm_mod
+from screenmind.config import settings as _settings
+
+_GW = "https://remote-gateway.invalid:8787/v1"  # never a real host
+_PREFILL = {"role": "assistant", "content": "<think>\n</think>\n"}
+
+
+def _resp(status, body=None, headers=None):
+    req = httpx.Request("POST", _GW + "/chat/completions")
+    return httpx.Response(status, json=body if body is not None else {}, headers=headers, request=req)
+
+
+def _ok(content="hi"):
+    return _resp(200, {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]})
+
+
+@pytest.fixture
+def remote(monkeypatch):
+    """Remote mode against a fake gateway; no real network."""
+    monkeypatch.setattr(_settings, "gemma_mode", "remote")
+    monkeypatch.setattr(_settings, "remote_base_url", _GW + "/")
+    monkeypatch.setattr(_settings, "remote_api_key", "sk-test")
+    monkeypatch.setattr(_settings, "google_api_key", None)
+    monkeypatch.setattr(_settings, "remote_model", "gemini-4-neon")
+    monkeypatch.setattr(_settings, "remote_reasoning_effort", None)
+    monkeypatch.setattr(_settings, "remote_audio_model", None)
+    monkeypatch.setattr(_settings, "remote_audio", True)
+    from screenmind.engine import model_manager
+    monkeypatch.setattr(model_manager, "_remote_status", "unknown")
+    monkeypatch.setattr(model_manager, "_remote_reason", "")
+    monkeypatch.setattr(model_manager, "_remote_noted_at", 0.0)
+    waits = []
+    monkeypatch.setattr(llm_mod, "_backoff_wait", lambda s: waits.append(s) or False)
+    return waits
+
+
+class TestRemoteChat:
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_request_shape(self, mock_client_cls, remote):
+        post = mock_client_cls.return_value.post
+        post.return_value = _ok("Hello")
+        assert chat([{"role": "user", "content": "hi"}], temperature=0.2, max_tokens=64) == "Hello"
+        args, kwargs = post.call_args
+        assert args[0] == _GW + "/chat/completions"
+        assert kwargs["headers"]["Authorization"] == "Bearer sk-test"
+        payload = kwargs["json"]
+        assert payload["model"] == "gemini-4-neon"
+        assert payload["temperature"] == 0.2 and payload["max_tokens"] == 64
+        assert "cache_prompt" not in payload
+        assert "reasoning_effort" not in payload
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_reasoning_effort_sent_when_set(self, mock_client_cls, remote, monkeypatch):
+        monkeypatch.setattr(_settings, "remote_reasoning_effort", "low")
+        post = mock_client_cls.return_value.post
+        post.return_value = _ok()
+        generate("x")
+        assert post.call_args[1]["json"]["reasoning_effort"] == "low"
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_gemini_default_base_and_google_key(self, mock_client_cls, remote, monkeypatch):
+        monkeypatch.setattr(_settings, "gemma_mode", "api")
+        monkeypatch.setattr(_settings, "remote_base_url", None)
+        monkeypatch.setattr(_settings, "remote_api_key", None)
+        monkeypatch.setattr(_settings, "google_api_key", "AIza-x")
+        post = mock_client_cls.return_value.post
+        post.return_value = _ok()
+        generate("x")
+        assert post.call_args[0][0] == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        assert post.call_args[1]["headers"]["Authorization"] == "Bearer AIza-x"
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_assistant_prefill_dropped(self, mock_client_cls, remote):
+        """The llama.cpp '<think></think>' prefill can't disable Gemini
+        thinking and a trailing assistant turn may be rejected."""
+        post = mock_client_cls.return_value.post
+        post.return_value = _ok()
+        user = {"role": "user", "content": "analyze"}
+        msgs = [user, dict(_PREFILL)]
+        chat(msgs)
+        assert post.call_args[1]["json"]["messages"] == [user]
+        assert msgs[-1] == _PREFILL  # caller's list untouched
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_local_mode_keeps_prefill_and_has_no_auth(self, mock_client_cls):
+        post = mock_client_cls.return_value.post
+        post.return_value = _ok()
+        chat([{"role": "user", "content": "a"}, dict(_PREFILL)])
+        kwargs = post.call_args[1]
+        assert kwargs["json"]["messages"][-1] == _PREFILL
+        assert "model" not in kwargs["json"]
+        assert not (kwargs.get("headers") or {}).get("Authorization")
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_retry_on_429_honours_retry_after(self, mock_client_cls, remote):
+        post = mock_client_cls.return_value.post
+        post.side_effect = [_resp(429, {"error": {"message": "slow down"}}, {"Retry-After": "3"}),
+                            _resp(503), _ok("done")]
+        assert generate("x") == "done"
+        assert post.call_count == 3
+        assert remote[0] == 3.0
+        assert len(remote) == 2 and 0 < remote[1] <= 60
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_retries_are_bounded_and_error_is_clear(self, mock_client_cls, remote):
+        post = mock_client_cls.return_value.post
+        post.return_value = _resp(429, {"error": {"message": "quota exceeded"}})
+        with pytest.raises(llm_mod.RemoteModelError, match="429.*quota exceeded") as ei:
+            generate("x")
+        assert post.call_count == llm_mod.REMOTE_MAX_ATTEMPTS
+        assert "sk-test" not in str(ei.value)
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_400_is_not_retried(self, mock_client_cls, remote):
+        post = mock_client_cls.return_value.post
+        post.return_value = _resp(400, {"error": {"message": "parameter_unknown"}})
+        with pytest.raises(llm_mod.RemoteModelError, match="400"):
+            generate("x")
+        assert post.call_count == 1
+        assert remote == []
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_cancel_during_backoff_raises_cancelled(self, mock_client_cls, remote, monkeypatch):
+        monkeypatch.setattr(llm_mod, "_backoff_wait", lambda s: True)  # cancelled while waiting
+        post = mock_client_cls.return_value.post
+        post.return_value = _resp(503)
+        with pytest.raises(InferenceCancelled):
+            generate("x")
+        assert post.call_count == 1
+        assert is_inference_active() is False
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_null_content_is_an_error(self, mock_client_cls, remote):
+        post = mock_client_cls.return_value.post
+        post.return_value = _resp(200, {"choices": [{"message": {"content": None}, "finish_reason": "length"}]})
+        with pytest.raises(llm_mod.RemoteModelError, match="length"):
+            generate("x")
+
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_audio_uses_audio_model_and_input_audio(self, mock_client_cls, remote, monkeypatch):
+        monkeypatch.setattr(_settings, "remote_audio_model", "gemini-4-hydrogen")
+        post = mock_client_cls.return_value.post
+        post.return_value = _ok("words")
+        assert transcribe_audio(b"RIFFwav") == "words"
+        payload = post.call_args[1]["json"]
+        assert payload["model"] == "gemini-4-hydrogen"
+        part = payload["messages"][0]["content"][1]
+        assert part["type"] == "input_audio" and part["input_audio"]["format"] == "wav"
+
+    @patch("screenmind.engine.llm_client.httpx.Client", side_effect=AssertionError("network call"))
+    def test_audio_refused_when_remote_audio_off(self, _no_net, remote, monkeypatch):
+        monkeypatch.setattr(_settings, "remote_audio", False)
+        with pytest.raises(ValueError, match="REMOTE_AUDIO"):
+            transcribe_audio(b"RIFFwav")
+
+
+class TestRemoteHealth:
+    @patch("screenmind.engine.llm_client.httpx.get")
+    def test_probe_uses_models_with_key(self, mock_get, remote):
+        mock_get.return_value = MagicMock(status_code=200)
+        assert is_available() is True
+        args, kwargs = mock_get.call_args
+        assert args[0] == _GW + "/models"
+        assert kwargs["headers"]["Authorization"] == "Bearer sk-test"
+
+    @patch("screenmind.engine.llm_client.httpx.get")
+    def test_probe_states(self, mock_get, remote):
+        mock_get.return_value = MagicMock(status_code=401)
+        assert llm_mod.remote_probe() == "auth_error"
+        assert is_available() is False
+        mock_get.return_value = MagicMock(status_code=500)
+        assert llm_mod.remote_probe() == "unreachable"
+        mock_get.side_effect = httpx.ConnectError("down")
+        assert llm_mod.remote_probe() == "unreachable"
+        assert get_server_status()["status"] == "unreachable"
+
+
+class TestSlotPolling:
+    def test_local_server_has_slots(self):
+        assert llm_mod.has_slot_endpoint() is True
+
+    def test_remote_has_no_slots(self, remote):
+        """llama-server's /slots doesn't exist remotely — polling it would add
+        a 10 s wait to every chat that pre-empts analysis."""
+        assert llm_mod.has_slot_endpoint() is False

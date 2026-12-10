@@ -393,3 +393,55 @@ class TestBackgroundMode:
             # subprocess.Popen([pythonw, "-m", "screenmind"]) — no --background
             cmd = [r"C:\Python312\pythonw.exe", "-m", "screenmind"]
             assert "--background" not in cmd
+
+
+# ── Model backend startup (remote opt-in) ───────────────────────────────
+
+
+class TestModelBackendStartup:
+    def test_remote_mode_never_touches_llama_server(self):
+        from screenmind import main as main_mod
+        from screenmind.engine import model_manager
+        with patch.object(main_mod.settings, "gemma_mode", "remote"), \
+             patch.object(model_manager, "refresh_remote_status", return_value="ok") as probe, \
+             patch.object(model_manager, "start_external_watcher") as watcher, \
+             patch.object(model_manager, "start_server", side_effect=AssertionError("spawn")), \
+             patch.object(model_manager, "sync_external_server", side_effect=AssertionError("llama probe")), \
+             patch("screenmind.setup_llama.ensure_llama_server", side_effect=AssertionError("install")):
+            ok, binary = main_mod._start_model_backend()
+        assert ok is True and binary is False
+        probe.assert_called_once()
+        watcher.assert_called_once()
+
+    def test_remote_unreachable_reports_not_ok(self):
+        from screenmind import main as main_mod
+        from screenmind.engine import model_manager
+        with patch.object(main_mod.settings, "gemma_mode", "remote"), \
+             patch.object(model_manager, "refresh_remote_status", return_value="unreachable"), \
+             patch.object(model_manager, "start_external_watcher"):
+            ok, _ = main_mod._start_model_backend()
+        assert ok is False
+
+    def test_local_mode_uses_llama_server(self):
+        from screenmind import main as main_mod
+        from screenmind.engine import model_manager
+        with patch.object(main_mod.settings, "gemma_mode", "local"), \
+             patch.object(model_manager, "sync_external_server", return_value=True) as sync, \
+             patch.object(model_manager, "start_external_watcher"), \
+             patch.object(model_manager, "refresh_remote_status", side_effect=AssertionError("remote")):
+            ok, _ = main_mod._start_model_backend()
+        assert ok is True
+        sync.assert_called_once()
+
+    def test_privacy_warning_names_host_not_key(self, caplog):
+        from screenmind import main as main_mod
+        printed = []
+        with patch.object(main_mod.settings, "gemma_mode", "remote"), \
+             patch.object(main_mod.settings, "remote_base_url", "https://remote-gateway.invalid/v1"), \
+             patch.object(main_mod.settings, "remote_api_key", "sk-never-print"), \
+             patch.object(main_mod, "_safe_print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))):
+            main_mod._warn_remote_privacy()
+        text = "\n".join(printed) + caplog.text
+        assert "remote-gateway.invalid" in text
+        assert "leave this machine" in text
+        assert "sk-never-print" not in text

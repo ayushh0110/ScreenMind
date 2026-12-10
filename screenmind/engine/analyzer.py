@@ -25,10 +25,17 @@ from PIL import Image
 
 from screenmind.config import settings
 from screenmind.engine import llm_client
+from screenmind.engine.llm_client import InferenceCancelled, RemoteModelError
 from screenmind.engine.browsers import BROWSER_NAMES, is_browser
 from screenmind.storage.models import ActivityRecord
 
 logger = logging.getLogger("screenmind.engine.analyzer")
+
+# Appended to the prompt when no screenshot is sent (REMOTE_VISION=false)
+_TEXT_ONLY_NOTE = (
+    "\n\nNo screenshot is attached. Base the analysis only on the window "
+    "title, app and extracted text above."
+)
 
 
 # ── The Prompt ───────────────────────────────────────────────────────────────
@@ -321,9 +328,33 @@ class GemmaAnalyzer:
         if not self._initialized:
             if llm_client.is_available():
                 self._initialized = True
-                logger.info(f"Connected to llama-server at {settings.llama_server_host}")
+                logger.info(f"Connected to {self._backend_label()}")
             else:
-                raise ConnectionError(f"Cannot reach llama-server at {settings.llama_server_host}")
+                raise ConnectionError(f"Cannot reach {self._backend_label()}")
+
+    @staticmethod
+    def _vision_call(prompt: str, image_bytes: bytes, temperature: float, max_tokens: int,
+                     cancellable: bool = False) -> str:
+        """Image + prompt, or the prompt alone when the remote model has no
+        vision (REMOTE_VISION=false) so the screenshot stays on this machine."""
+        if llm_client.images_allowed():
+            return llm_client.chat_with_images(
+                prompt=prompt, images=[image_bytes],
+                temperature=temperature, max_tokens=max_tokens,
+                cancellable=cancellable,
+            )
+        return llm_client.chat(
+            [{"role": "user", "content": prompt + _TEXT_ONLY_NOTE}],
+            temperature=temperature, max_tokens=max_tokens,
+            cancellable=cancellable,
+        )
+
+    @staticmethod
+    def _backend_label() -> str:
+        from screenmind.config import is_remote_mode
+        if is_remote_mode(settings):
+            return f"remote model {settings.remote_model} at {settings.remote_host}"
+        return f"llama-server at {settings.llama_server_host}"
 
     def analyze_screenshot(
         self,
@@ -371,13 +402,8 @@ class GemmaAnalyzer:
         # worker retries or re-queues them and marks the capture failed so it
         # is backfilled later; re-analysis reports them instead of overwriting
         # the stored analysis. Only unparseable output becomes a fallback record.
-        raw_response = llm_client.chat_with_images(
-            prompt=prompt,
-            images=[image_bytes],
-            temperature=0.0,
-            max_tokens=1800,
-            cancellable=cancellable,
-        )
+        raw_response = self._vision_call(prompt, image_bytes, temperature=0.0, max_tokens=1800,
+                                         cancellable=cancellable)
 
         elapsed = time.time() - start_time
         logger.info(f"Inference completed in {elapsed:.1f}s")
@@ -387,6 +413,8 @@ class GemmaAnalyzer:
             record, regions = self._parse_merged_response(raw_response, app_name_hint, window_title)
             return record, regions
 
+        except (RemoteModelError, InferenceCancelled):
+            raise  # the worker stores status='failed' (retried by backfill) or re-queues
         except Exception as e:
             logger.error(f"Could not parse analysis: {e}")
             return ActivityRecord(
@@ -451,13 +479,8 @@ class GemmaAnalyzer:
         # is backfilled later; re-analysis reports them instead of overwriting
         # the stored analysis. Only unparseable output becomes a fallback record.
         # chat_with_images() — no prefill = natural thinking enabled
-        raw_response = llm_client.chat_with_images(
-            prompt=prompt,
-            images=[image_bytes],
-            temperature=0.0,
-            max_tokens=1024,
-            cancellable=cancellable,
-        )
+        raw_response = self._vision_call(prompt, image_bytes, temperature=0.0, max_tokens=1024,
+                                         cancellable=cancellable)
 
         elapsed = time.time() - start_time
         logger.info(f"Balanced analysis done in {elapsed:.1f}s")
@@ -467,6 +490,8 @@ class GemmaAnalyzer:
             record = self._parse_response(raw_response, app_name_hint, window_title)
             return record, []
 
+        except (RemoteModelError, InferenceCancelled):
+            raise
         except Exception as e:
             logger.error(f"Could not parse balanced analysis: {e}")
             return ActivityRecord(
@@ -508,15 +533,25 @@ class GemmaAnalyzer:
             hints.append(f"Extracted text (accurate):\n{filtered_ocr}")
         context_str = f"\n\nContext: {chr(10).join(hints)}" if hints else ""
 
-        image_bytes = self._image_to_bytes(image)
-        img_b64 = base64.b64encode(image_bytes).decode()
-        messages = [
-            {"role": "user", "content": [
+        if llm_client.images_allowed():
+            image_bytes = self._image_to_bytes(image)
+            img_b64 = base64.b64encode(image_bytes).decode()
+            user_content = [
                 {"type": "text", "text": SPLIT_ANALYSIS_PROMPT + context_str},
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
-            ]},
-            {"role": "assistant", "content": "<think>\n</think>\n"},
+            ]
+        else:
+            # REMOTE_VISION=false: OCR text only, the screenshot never leaves
+            user_content = SPLIT_ANALYSIS_PROMPT + context_str + _TEXT_ONLY_NOTE
+        messages = [
+            {"role": "user", "content": user_content},
         ]
+        # GEMMA_MODE=remote strips this prefill in llm_client._remote_payload.
+        # The empty-think prefill switches off Gemma's thinking on llama-server.
+        # Remote servers (LLM_MODEL set, e.g. Gemini) reject a trailing
+        # assistant message with HTTP 400, so send the user turn only.
+        if not settings.llm_model:
+            messages.append({"role": "assistant", "content": "<think>\n</think>\n"})
 
         # Flow: Gemma → parse → repair → regex → ask once more → fallback record.
         # Inference errors propagate straight away (see analyze_screenshot_balanced):

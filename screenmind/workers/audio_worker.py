@@ -255,13 +255,13 @@ class AudioWorker:
         try:
             from screenmind.engine import llm_client
             self._available = llm_client.is_available()
-            error = None if self._available else "llama-server not available"
+            error = None if self._available else "model backend not available"
         except Exception as e:
             self._available = False
             error = f"Transcription init failed: {e}"
 
         if self._available and not was_available:
-            logger.info("Gemma audio transcription ready (via llama-server).")
+            logger.info("Audio transcription ready.")
         elif error and not self._unavailable_logged:
             logger.warning(f"{error} — meeting transcription disabled until it is reachable")
         self._unavailable_logged = not self._available

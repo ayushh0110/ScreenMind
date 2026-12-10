@@ -60,6 +60,8 @@ async function renderChat(el) {
       _modelState.modelDownloaded = status.model.model_downloaded;
       _modelState.download = status.model.download;
       _modelState.message = status.model.message || '';
+      _modelState.remote = !!status.model.remote;
+      _modelState.remoteHost = status.model.remote_host || '';
     }
   } catch {}
 
@@ -116,7 +118,12 @@ function _updateChatLockState() {
   _chatWasLocked = true;
   inputBar.classList.add('disabled');
   const chatInput = document.getElementById('chat-input');
-  if (chatInput) { chatInput.placeholder = 'Download a model to start chatting...'; chatInput.disabled = true; }
+  if (chatInput) {
+    chatInput.placeholder = _modelState.remote
+      ? 'Waiting for the remote model endpoint...'
+      : 'Download a model to start chatting...';
+    chatInput.disabled = true;
+  }
   const sendBtn = document.getElementById('chat-send');
   if (sendBtn) sendBtn.disabled = true;
 
@@ -139,6 +146,21 @@ function _updateChatLockState() {
         <a href="#" onclick="hubCancelDownload();return false" style="color:#f87171;font-size:0.85rem">Cancel</a>
       </div>
       <div class="chat-locked-hint">✓ Chat unlocks automatically once ready!</div>`;
+  } else if (_modelState.remote && _modelState.status === 'starting') {
+    lockEl.innerHTML = `
+      <div class="chat-locked-icon">🧠⚡</div>
+      <h3 class="chat-locked-title">Checking remote endpoint...</h3>
+      <p class="chat-locked-desc">Connecting to ${escapeHtml(_modelState.activeModel || 'the remote model')} at ${escapeHtml(_modelState.remoteHost)}.</p>
+      <div class="spinner" style="margin:12px auto"></div>`;
+  } else if (_modelState.remote) {
+    lockEl.innerHTML = `
+      <div class="chat-locked-icon">🧠🔌</div>
+      <h3 class="chat-locked-title">Remote endpoint unavailable</h3>
+      <p class="chat-locked-desc">${escapeHtml(_modelState.message || 'Remote endpoint unreachable.')}</p>
+      <p class="chat-locked-desc">Model: ${escapeHtml(_modelState.activeModel || '')} at ${escapeHtml(_modelState.remoteHost)}</p>
+      <div style="display:flex;gap:10px;justify-content:center;margin-top:8px">
+        <button class="btn btn-primary btn-sm" onclick="retryModelStart()">🔄 Retry</button>
+      </div>`;
   } else if (_modelState.status === 'starting') {
     lockEl.innerHTML = `
       <div class="chat-locked-icon">🧠⚡</div>
@@ -150,7 +172,7 @@ function _updateChatLockState() {
     lockEl.innerHTML = `
       <div class="chat-locked-icon">🧠🔌</div>
       <h3 class="chat-locked-title">Something went wrong</h3>
-      <p class="chat-locked-desc">${_modelState.message || "Server couldn't start. Check GPU/VRAM."}</p>
+      <p class="chat-locked-desc">${escapeHtml(_modelState.message || "Server couldn't start. Check GPU/VRAM.")}</p>
       <div style="display:flex;gap:10px;justify-content:center;margin-top:8px">
         <a href="#" onclick="openModelHub();return false" style="color:var(--accent);font-size:0.85rem">Open Model Hub</a>
         <button class="btn btn-primary btn-sm" onclick="retryModelStart()">🔄 Retry</button>
@@ -173,7 +195,8 @@ function _escapeHtml(text) {
 }
 
 function _formatAnswer(text) {
-  return text
+  // Escape first: the answer is model (or remote endpoint) output, never HTML
+  return _escapeHtml(text)
     .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
     .replace(/\*(.*?)\*/g, '<em>$1</em>')
     .replace(/\n/g, '<br>');

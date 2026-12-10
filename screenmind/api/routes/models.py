@@ -17,6 +17,19 @@ _EXTERNAL_ERROR = (
 )
 
 
+_REMOTE_ERROR = (
+    "ScreenMind is using a remote model endpoint (GEMMA_MODE=remote). Set "
+    "GEMMA_MODE=local and restart to download, switch or run local models."
+)
+
+
+def _remote_refused():
+    """409 for local-model lifecycle actions while in remote mode, else None."""
+    if model_manager.is_remote():
+        return JSONResponse({"error": _REMOTE_ERROR}, status_code=409)
+    return None
+
+
 async def _external_in_use() -> bool:
     """Fresh check (off the event loop) — the server may have just stopped."""
     return await asyncio.to_thread(model_manager.sync_external_server)
@@ -26,6 +39,10 @@ async def _external_in_use() -> bool:
 async def list_models():
     """List available models with download status."""
     models = model_manager.list_models()
+    if model_manager.is_remote():
+        # Remote model is in use — no upgrade hints, no catalog model active
+        return {"models": models, "active": settings.remote_model,
+                "is_top_model": True, "remote": True}
     active = model_manager.get_active_model() or settings.active_model
     top_tier = max(m["tier"] for m in models) if models else 0
     active_tier = next((m["tier"] for m in models if m["key"] == active), 0)
@@ -49,6 +66,8 @@ async def pull_model(request: Request):
     key = body.get("tag", "") or body.get("key", "")
     quant = body.get("quant")  # optional: selected variant from dropdown
 
+    if (refused := _remote_refused()):
+        return refused
     info = model_manager.get_model_info(key)
     if not info:
         return JSONResponse({"error": "Unknown model"}, status_code=400)
@@ -84,6 +103,8 @@ async def switch_model(request: Request):
     body = await request.json()
     key = body.get("tag", "") or body.get("key", "")
 
+    if (refused := _remote_refused()):
+        return refused
     info = model_manager.get_model_info(key)
     if not info:
         return JSONResponse({"error": "Unknown model"}, status_code=400)
@@ -113,7 +134,14 @@ async def restart_model_server():
     """
     Force-restart the server with the current active model.
     Used by the Retry button — guarantees a real restart regardless of active key. (#5)
+    In remote mode, Retry re-probes the remote endpoint instead.
     """
+    if model_manager.is_remote():
+        state = await asyncio.to_thread(model_manager.refresh_remote_status)
+        if state == "ok":
+            return JSONResponse({"status": state}, status_code=200)
+        return JSONResponse({"status": state, "error": model_manager.remote_message()},
+                            status_code=503)
     if await _external_in_use():
         return JSONResponse({"error": _EXTERNAL_ERROR}, status_code=409)
     threading.Thread(
@@ -140,6 +168,8 @@ async def set_variant(request: Request):
     key = body.get("key", "")
     quant = body.get("quant", "")
 
+    if (refused := _remote_refused()):
+        return refused
     info = model_manager.get_model_info(key)
     if not info:
         return JSONResponse({"error": "Unknown model"}, status_code=400)

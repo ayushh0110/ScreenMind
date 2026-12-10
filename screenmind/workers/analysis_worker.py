@@ -38,7 +38,8 @@ from screenmind.config import settings
 from screenmind.engine.analyzer import GemmaAnalyzer
 from screenmind.engine.dev_context import DevContextDetector
 from screenmind.engine.embedder import Embedder
-from screenmind.engine.llm_client import InferenceCancelled
+from screenmind.config import is_remote_mode
+from screenmind.engine.llm_client import InferenceCancelled, RemoteModelError
 from screenmind.engine.ocr import OCRExtractor
 from screenmind.privacy.data_filter import (
     active_redaction_types, redact_analysis, redact_extracted, redact_text,
@@ -146,6 +147,11 @@ class AnalysisWorker:
         self._running = False
         self._processed = 0
         self._errors = 0
+        # Remote mode: backfill only rows captured after this process started
+        # (earlier ones were captured under the local-only promise), and never
+        # while incognito. capture_worker is injected by main.
+        self._started_at = datetime.now()
+        self.capture_worker = None
 
         # Lazy-init embedder (large model download on first use)
         self._embedder_available = True
@@ -482,8 +488,10 @@ class AnalysisWorker:
                                     cancellable=True,  # Chat may pre-empt
                                 ),
                             )
-                        except InferenceCancelled:
-                            raise  # Don't retry — bubble up for re-queue
+                        except (InferenceCancelled, RemoteModelError):
+                            # Cancel: re-queue. Remote error: llm_client already
+                            # retried; the row is stored as failed for backfill.
+                            raise
                         except Exception as e:
                             if not _is_retryable(e):
                                 raise  # Would fail the same way again
@@ -743,17 +751,28 @@ class AnalysisWorker:
         """
         if time.monotonic() < self._backfill_resume_at:
             return  # Backing off after a failure
+        remote = is_remote_mode(settings)
+        if remote:
+            if self.capture_worker is not None and getattr(self.capture_worker, "incognito", False):
+                return  # incognito: no data leaves the machine
+            from screenmind.engine import model_manager
+            if not model_manager.is_server_running():
+                return  # endpoint down, key rejected or rate limited: don't spin
         try:
             conn = self._db._get_conn()
             given_up = {aid for aid, n in self._backfill_failures.items()
                         if n >= BACKFILL_MAX_ATTEMPTS}
+            since_sql, params = "", ()
+            if remote:
+                since_sql = " AND timestamp >= ?"
+                params = (self._started_at.isoformat(),)
             rows = conn.execute(
-                """SELECT id, screenshot_path, window_title, detected_app, ocr_text, ocr_boxes
+                f"""SELECT id, screenshot_path, window_title, detected_app, ocr_text, ocr_boxes
                    FROM activities
                    WHERE status IN ('pending', 'skipped', 'failed')
-                     AND DATE(timestamp) = DATE('now', 'localtime')
+                     AND DATE(timestamp) = DATE('now', 'localtime'){since_sql}
                    ORDER BY timestamp DESC LIMIT ?""",
-                (len(given_up) + 1,),
+                params + (len(given_up) + 1,),
             ).fetchall()
             row = next((r for r in rows if r[0] not in given_up), None)
 

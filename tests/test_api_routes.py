@@ -334,6 +334,95 @@ async def test_setup_complete_with_session_can_set_pin(client, tmp_path, monkeyp
     assert _verify_pin("1111", settings.dashboard_pin_hash)
     status = await client.get("/api/auth/status")
     assert status.json()["first_run"] is False
+# ── Remote model endpoint (opt-in) ─────────────────────────────────────
+
+@pytest.fixture
+def remote_mode(monkeypatch):
+    from screenmind.config import settings
+    from screenmind.engine import model_manager
+    monkeypatch.setattr(settings, "gemma_mode", "remote")
+    monkeypatch.setattr(settings, "remote_base_url", "https://remote-gateway.invalid/v1")
+    monkeypatch.setattr(settings, "remote_api_key", "sk-secret-remote")
+    monkeypatch.setattr(settings, "google_api_key", "AIza-secret-google")
+    monkeypatch.setattr(settings, "remote_model", "gemini-4-neon")
+    monkeypatch.setattr(model_manager, "_remote_status", "ok")
+    return settings
+
+
+@pytest.mark.asyncio
+async def test_remote_key_never_exposed(client, remote_mode):
+    for path in ("/api/settings", "/api/status", "/api/models"):
+        body = (await client.get(path)).text
+        for secret in ("sk-secret-remote", "AIza-secret-google"):
+            assert secret not in body, f"{secret} leaked by {path}"
+    s = (await client.get("/api/settings")).json()
+    assert s["remote_enabled"] is True
+    assert s["remote_api_key_set"] is True
+    assert s["remote_model"] == "gemini-4-neon"
+    assert s["remote_host"] == "remote-gateway.invalid"
+
+
+@pytest.mark.asyncio
+async def test_status_reports_remote_model(client, remote_mode):
+    model = (await client.get("/api/status")).json()["model"]
+    assert model["status"] == "ready"
+    assert model["remote"] is True
+    assert model["active_model"] == "gemini-4-neon"
+    assert model["remote_host"] == "remote-gateway.invalid"
+
+
+@pytest.mark.asyncio
+async def test_models_list_shows_remote_active(client, remote_mode):
+    data = (await client.get("/api/models")).json()
+    assert data["remote"] is True
+    assert data["active"] == "gemini-4-neon"
+    assert data["is_top_model"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,body", [
+    ("/api/models/switch", {"key": "gemma-4-e4b"}),
+    ("/api/models/pull", {"key": "gemma-4-e4b"}),
+    ("/api/models/variant", {"key": "gemma-4-e2b", "quant": "Q8_0"}),
+])
+async def test_model_lifecycle_refused_in_remote_mode(client, remote_mode, path, body):
+    from unittest.mock import patch
+    from screenmind.engine import model_manager
+    with patch.object(model_manager, "switch_model") as switch, \
+         patch.object(model_manager, "download_and_start") as pull, \
+         patch.object(model_manager, "restart_server") as restart:
+        resp = await client.post(path, json=body)
+    assert resp.status_code == 409
+    assert "GEMMA_MODE" in resp.json()["error"]
+    switch.assert_not_called(); pull.assert_not_called(); restart.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_restart_in_remote_mode_reprobes(client, remote_mode):
+    from unittest.mock import patch
+    from screenmind.engine import model_manager
+    with patch.object(model_manager, "refresh_remote_status", return_value="ok") as probe, \
+         patch.object(model_manager, "restart_server") as restart:
+        resp = await client.post("/api/models/restart")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ok"
+    probe.assert_called_once()
+    restart.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_settings_post_cannot_enable_remote(client):
+    from unittest.mock import patch
+    from screenmind.config import settings
+    with patch("screenmind.config._write_json_atomic"):
+        resp = await client.post("/api/settings", json={
+            "gemma_mode": "remote", "remote_base_url": "https://attacker.invalid/v1",
+            "remote_api_key": "sk-x"})
+    assert resp.status_code == 200
+    assert settings.gemma_mode == "local"
+    assert settings.remote_base_url is None
+    assert settings.remote_api_key is None
+    assert resp.json()["remote_enabled"] is False
 
 
 

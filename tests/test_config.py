@@ -148,3 +148,102 @@ class TestSettingsFileSafety:
         s.save_runtime_overrides({"capture_interval": 30})
         assert _file(s)["capture_interval"] == 30
         assert list(tmp_path.glob("settings.json.corrupt-*"))
+
+
+# ── Remote model endpoint (opt-in) ─────────────────────────────────────
+
+import pytest
+from pydantic import ValidationError
+
+from screenmind.config import GEMINI_OPENAI_BASE_URL, is_remote_mode
+
+
+_REMOTE_ENV = ("GEMMA_MODE", "REMOTE_BASE_URL", "REMOTE_API_KEY", "REMOTE_MODEL",
+               "REMOTE_REASONING_EFFORT", "REMOTE_AUDIO_MODEL", "REMOTE_VISION",
+               "REMOTE_AUDIO", "GOOGLE_API_KEY")
+
+
+@pytest.fixture
+def clean_env(monkeypatch):
+    for name in _REMOTE_ENV:
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+class TestRemoteSettings:
+    def test_local_is_the_default(self, clean_env):
+        s = Settings(_env_file=None, data_dir="/tmp/test")
+        assert s.gemma_mode == "local"
+        assert is_remote_mode(s) is False
+        assert s.remote_reasoning_effort is None
+        assert s.remote_vision is True and s.remote_audio is True
+
+    def test_env_turns_remote_on(self, clean_env):
+        clean_env.setenv("GEMMA_MODE", "remote")
+        clean_env.setenv("REMOTE_BASE_URL", "http://127.0.0.1:8787/v1/")
+        clean_env.setenv("REMOTE_API_KEY", "sk-local")
+        clean_env.setenv("REMOTE_MODEL", "gemini-4-neon")
+        clean_env.setenv("REMOTE_REASONING_EFFORT", "low")
+        clean_env.setenv("REMOTE_AUDIO", "false")
+        s = Settings(_env_file=None, data_dir="/tmp/test")
+        assert is_remote_mode(s) is True
+        assert s.remote_chat_base == "http://127.0.0.1:8787/v1"
+        assert s.remote_key == "sk-local"
+        assert s.remote_model == "gemini-4-neon"
+        assert s.remote_reasoning_effort == "low"
+        assert s.remote_audio is False
+        assert s.remote_host == "127.0.0.1:8787"
+
+    def test_legacy_api_mode_is_remote_with_gemini_and_google_key(self, clean_env):
+        """GEMMA_MODE=api + GOOGLE_API_KEY keeps working: Gemini's endpoint."""
+        clean_env.setenv("GEMMA_MODE", "api")
+        clean_env.setenv("GOOGLE_API_KEY", "AIza-test")
+        s = Settings(_env_file=None, data_dir="/tmp/test")
+        assert is_remote_mode(s) is True
+        assert s.remote_chat_base == GEMINI_OPENAI_BASE_URL.rstrip("/")
+        assert s.remote_key == "AIza-test"
+        assert s.remote_host == "generativelanguage.googleapis.com"
+
+    def test_remote_api_key_wins_over_google_key(self, clean_env):
+        s = Settings(_env_file=None, data_dir="/tmp/test", gemma_mode="remote",
+                     remote_api_key="sk-a", google_api_key="AIza-b")
+        assert s.remote_key == "sk-a"
+
+    def test_empty_effort_means_unset(self, clean_env):
+        clean_env.setenv("REMOTE_REASONING_EFFORT", "")
+        s = Settings(_env_file=None, data_dir="/tmp/test")
+        assert s.remote_reasoning_effort is None
+
+    def test_unknown_effort_rejected(self, clean_env):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, data_dir="/tmp/test", remote_reasoning_effort="turbo")
+
+    def test_credentials_in_base_url_rejected(self, clean_env):
+        """httpx would swap the Bearer key for Basic auth and log the URL."""
+        with pytest.raises(ValidationError, match="user:password"):
+            Settings(_env_file=None, data_dir="/tmp/test", gemma_mode="remote",
+                     remote_base_url="https://user:pass@gw.example:8443/v1")
+
+    def test_host_includes_port(self, clean_env):
+        s = Settings(_env_file=None, data_dir="/tmp/test", gemma_mode="remote",
+                     remote_base_url="https://gw.example:8443/v1")
+        assert s.remote_host == "gw.example:8443"
+
+    def test_routing_and_key_cannot_be_set_from_settings_json(self, tmp_path, clean_env):
+        """The dashboard (POST /api/settings) must not be able to switch to a
+        remote endpoint, redirect it, or store the key in plaintext."""
+        s = Settings(_env_file=None, data_dir=str(tmp_path))
+        s.save_runtime_overrides({
+            "gemma_mode": "remote",
+            "remote_base_url": "https://attacker.example/v1",
+            "remote_api_key": "sk-leak",
+            "remote_model": "gemini-4-hydrogen",
+            "remote_reasoning_effort": "medium",
+        })
+        written = _file(s)
+        assert "gemma_mode" not in written
+        assert "remote_base_url" not in written
+        assert "remote_api_key" not in written
+        assert s.gemma_mode == "local"
+        assert written["remote_model"] == "gemini-4-hydrogen"
+        assert s.remote_reasoning_effort == "medium"

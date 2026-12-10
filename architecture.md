@@ -53,6 +53,8 @@
 
 **Core principle:** everything is computed locally. Screenshots, analysis, search, and chat all run on your machine, and there is no telemetry. The network is only used to download llama-server and models, and for integrations you turn on (webhooks, Notion).
 
+**Exception (opt-in):** `GEMMA_MODE=remote` (legacy `api`) sends every inference request to an OpenAI-compatible endpoint (`REMOTE_BASE_URL`, default Gemini's `…/v1beta/openai/`), so screenshots, OCR text and audio leave the machine. `llm_client.chat()` then posts to `<base>/chat/completions` with a Bearer key and `model`. It omits `cache_prompt` and the fast-mode `<think>` prefill, sends `reasoning_effort` when set, and retries 408/429/5xx up to 3 times. `model_manager` never starts or downloads llama-server in this mode. It reports status from a cached `GET <base>/models` probe, refreshed every 60 s. The mode, base URL and key are env-only, and the dashboard shows an off-device indicator.
+
 ---
 
 ## 2. Multi-Model AI Pipeline
@@ -346,7 +348,7 @@ Only screenshot analysis is sent as cancellable. Meeting and voice memo transcri
 
 Inference errors reach the analysis worker, which is the only place they are retried: connection problems and server errors get up to 3 attempts with a delay, then the capture is marked `failed` (backfill picks it up later, one attempt per pass). Requests llama-server rejects (4xx, e.g. too large for the context) aren't retried. Unparseable model output is asked for once more, then becomes a fallback record.
 
-Every request is sent with `cache_prompt: true`, so llama-server reuses the cached prefix shared between requests (system prompts, analysis instructions) instead of re-processing it.
+In local mode every request is sent with `cache_prompt: true` (remote mode omits it), so llama-server reuses the cached prefix shared between requests (system prompts, analysis instructions) instead of re-processing it.
 
 ---
 

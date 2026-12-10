@@ -84,6 +84,60 @@ def _safe_print(*args, **kwargs):
         print(*args, file=sys.stderr, **kwargs)  # noqa: T201
 
 
+def _warn_remote_privacy():
+    """Loud startup warning for remote mode. Names the host, never the key."""
+    host = settings.remote_host
+    msg = (f"Remote model mode: screenshots, OCR text and audio leave this machine "
+           f"and are sent to {host} ({settings.remote_model}).")
+    logger.warning(msg)
+    _safe_print("")
+    _safe_print("=" * 70)
+    _safe_print(f"WARNING: GEMMA_MODE={settings.gemma_mode} - {msg}")
+    _safe_print("   This disables the local-only privacy guarantee.")
+    _safe_print("   Set GEMMA_MODE=local to keep all data on your machine.")
+    _safe_print("=" * 70)
+
+
+def _start_model_backend() -> tuple:
+    """Bring up the model backend. Returns (ready, llama_binary_available).
+
+    Remote mode never looks for, installs or starts llama-server: it does one
+    GET <base>/models probe and starts the watcher that keeps it current.
+    """
+    from screenmind.config import is_remote_mode
+    from screenmind.engine import model_manager
+    if is_remote_mode(settings):
+        if settings.remote_key is None:
+            logger.warning("Remote mode: no API key set (REMOTE_API_KEY, or GOOGLE_API_KEY for "
+                           "Google's Gemini API); requests go out without Authorization.")
+        state = model_manager.refresh_remote_status()
+        model_manager.start_external_watcher()
+        if state != "ok":
+            logger.warning(f"Remote model endpoint {settings.remote_host} is {state}; "
+                           "will keep checking in the background.")
+        return state == "ok", False
+
+    # A server already answering at LLAMA_SERVER_HOST (started by hand, by
+    # another tool, or on another machine) is used as-is — no local binary
+    # needed. Only when nothing answers do we look for (or offer to install)
+    # the binary and start our own.
+    llama_binary_available = False
+    if model_manager.sync_external_server():
+        logger.info(f"OK - using llama-server already running at {settings.llama_server_host}")
+        llm_server_ok = True
+    else:
+        from screenmind.setup_llama import ensure_llama_server
+        llama_binary_available = ensure_llama_server()
+        if llama_binary_available:
+            logger.info("llama-server not running — starting automatically...")
+            llm_server_ok = model_manager.start_server(settings.active_model, timeout=120)
+        else:
+            llm_server_ok = False
+    # Pick up an external server started, restarted or swapped later on
+    model_manager.start_external_watcher()
+    return llm_server_ok, llama_binary_available
+
+
 async def main():
     """Initialize and run all ScreenMind services."""
 
@@ -147,31 +201,20 @@ async def main():
     logger.info(f"Model: {settings.active_model} ({settings.analysis_mode} analysis)")
     if settings.blocked_apps_list:
         logger.info(f"Privacy zones: {', '.join(settings.blocked_apps_list)}")
+    from screenmind.config import is_remote_mode
+    if is_remote_mode(settings):
+        _warn_remote_privacy()
     _safe_print()
 
-    # ── llama-server ─────────────────────────────────────────────────
-    # A server already answering at LLAMA_SERVER_HOST (started by hand, by
-    # another tool, or on another machine) is used as-is — no local binary
-    # needed. Only when nothing answers do we look for (or offer to install)
-    # the binary and start our own.
+    # ── Model backend (llama-server, or opt-in remote endpoint) ─────
     from screenmind.engine import model_manager
-    llama_binary_available = False
-    if model_manager.sync_external_server():
-        logger.info(f"OK - using llama-server already running at {settings.llama_server_host}")
-        llm_server_ok = True
-    else:
-        from screenmind.setup_llama import ensure_llama_server
-        llama_binary_available = ensure_llama_server()
-        if llama_binary_available:
-            logger.info("llama-server not running — starting automatically...")
-            llm_server_ok = model_manager.start_server(settings.active_model, timeout=120)
-        else:
-            llm_server_ok = False
-    # Pick up an external server started, restarted or swapped later on
-    model_manager.start_external_watcher()
+    llm_server_ok, llama_binary_available = _start_model_backend()
 
     check_disk_space()
-    if not llm_server_ok:
+    if not llm_server_ok and is_remote_mode(settings):
+        logger.warning("Remote model not reachable yet -- screenshots are captured")
+        logger.warning("and analyzed once the endpoint answers.")
+    elif not llm_server_ok:
         _safe_print()
         logger.warning("Starting without Gemma 4 -- screenshots will be captured")
         logger.warning("but NOT analyzed until llama-server is available.")
@@ -204,6 +247,7 @@ async def main():
     # ── Workers ──────────────────────────────────────────────────────
     capture_worker = CaptureWorker(queue=processing_queue, database=db)
     analysis_worker = AnalysisWorker(queue=processing_queue, database=db)
+    analysis_worker.capture_worker = capture_worker  # remote backfill checks incognito
 
     # ── Restore persisted capture state ──────────────────────────────
     if not settings.capture_paused:

@@ -27,7 +27,7 @@
   <div style="text-align:center;max-width:420px;padding:40px">
     <div style="font-size:3.5rem;margin-bottom:12px">🧠</div>
     <div style="font-size:1.6rem;font-weight:700;color:var(--text);margin-bottom:4px">Welcome to ScreenMind</div>
-    <div style="color:var(--text-muted);font-size:0.9rem;margin-bottom:32px">Your AI-powered screen activity journal — 100% local, 100% private.</div>
+    <div id="welcome-privacy" style="color:var(--text-muted);font-size:0.9rem;margin-bottom:32px">Your AI-powered screen activity journal — 100% local, 100% private.</div>
 
     <div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:16px;padding:24px;text-align:left;margin-bottom:24px">
       <div style="font-size:0.85rem;font-weight:600;color:var(--text);margin-bottom:16px">🔐 Secure your dashboard (optional)</div>
@@ -110,6 +110,7 @@
                 <span class="status-dot paused" id="status-dot"></span>
                 <span id="status-text">Ready</span>
             </div>
+            <div class="status-badge" id="remote-indicator" role="status" hidden style="color:var(--text-primary,inherit);font-weight:600"></div>
         </div>
     </aside>
 
