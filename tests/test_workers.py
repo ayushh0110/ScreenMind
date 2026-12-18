@@ -458,7 +458,7 @@ class TestCaptureThrottle:
 
 
 class TestAnalysisWorkerProcess:
-    """_process(): chat pre-emption and sensitive-data redaction."""
+    """_process(): chat pre-emption, sensitive-data redaction, and when OCR runs."""
 
     CARD = "4111 1111 1111 1111"          # Luhn-valid test number
     KEY = "sk-abcdefghijklmnopqrstuvwxyz123456"
@@ -732,6 +732,58 @@ class TestAnalysisWorkerProcess:
         stored, row = self._stored_text(db, capture.activity_id)
         assert row["ocr_text"] is None and row["ocr_boxes"] is None
         assert "hunter22" not in stored
+
+    PAGE_OCR = "Page heading\nPage body text"
+
+    def _with_a11y_text(self, worker, capture, a11y_text):
+        worker._ocr.extract_text_with_boxes.return_value = (self.PAGE_OCR, [
+            {"box": [[10, 10], [300, 10], [300, 30], [10, 30]], "text": "Page heading", "conf": 0.9},
+            {"box": [[10, 40], [300, 40], [300, 60], [10, 60]], "text": "Page body text", "conf": 0.9},
+        ])
+        capture.a11y_text = a11y_text
+
+    async def test_repeated_placeholder_line_still_runs_ocr(self, worker, capture, db):
+        a11y_text = "\n".join(["Placeholder Window"] * 8)
+        assert len(a11y_text) > 100
+        self._with_a11y_text(worker, capture, a11y_text)
+        await worker._process(capture)
+
+        assert worker._ocr.extract_text_with_boxes.call_count == 1
+        _, row = self._stored_text(db, capture.activity_id)
+        assert "Page body text" in row["ocr_text"]
+
+    async def test_native_app_a11y_text_skips_ocr(self, worker, capture, db):
+        a11y_text = ("Meeting notes for Thursday\nAgenda: budget review and hiring plan\n"
+                     "Action items are listed below\nSend the draft to the team by Friday")
+        assert len(a11y_text) > 100
+        self._with_a11y_text(worker, capture, a11y_text)
+        await worker._process(capture)
+
+        assert worker._ocr.extract_text_with_boxes.call_count == 0
+        _, row = self._stored_text(db, capture.activity_id)
+        assert row["ocr_text"] == a11y_text
+
+    async def test_short_repeated_placeholder_keeps_a11y_prefix_and_ocr(self, worker, capture, db):
+        a11y_text = "\n".join(["Placeholder Window"] * 4)
+        assert len(a11y_text) < 100
+        self._with_a11y_text(worker, capture, a11y_text)
+        await worker._process(capture)
+
+        assert worker._ocr.extract_text_with_boxes.call_count == 1
+        _, row = self._stored_text(db, capture.activity_id)
+        assert row["ocr_text"] == (
+            a11y_text + "\n--- (from image OCR) ---\n" + self.PAGE_OCR)
+
+    async def test_single_long_a11y_line_skips_ocr(self, worker, capture, db):
+        a11y_text = ("The quarterly report shows steady growth in every region, "
+                     "with the strongest results coming from new customers")
+        assert len(a11y_text) > 100
+        self._with_a11y_text(worker, capture, a11y_text)
+        await worker._process(capture)
+
+        assert worker._ocr.extract_text_with_boxes.call_count == 0
+        _, row = self._stored_text(db, capture.activity_id)
+        assert row["ocr_text"] == a11y_text
 
 
 class TestBackfillBackoff:

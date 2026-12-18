@@ -382,8 +382,12 @@ class AnalysisWorker:
             if a11y_text and len(a11y_text.strip()) > 100:
                 a11y_lower = a11y_text.lower()
                 chrome_hits = sum(1 for m in CHROME_MARKERS if m in a11y_lower)
+                # One line repeated is a placeholder (e.g. the same title on every
+                # child window), not app content, however long it gets
+                a11y_lines = [line.strip() for line in a11y_text.split('\n') if line.strip()]
+                is_repeated_line = len(a11y_lines) > 1 and len(set(a11y_lines)) == 1
                 # 3+ chrome markers = it's window UI, not app content
-                a11y_is_content = chrome_hits < 3
+                a11y_is_content = chrome_hits < 3 and not is_repeated_line
 
             if a11y_text and a11y_is_content:
                 # A11y has real content (native apps like Notepad, File Explorer)
