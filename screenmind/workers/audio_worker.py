@@ -804,7 +804,8 @@ If a section has no content, write "None discussed."
             if len(transcript) <= 4000:
                 # Short transcript — single call
                 prompt = FINAL_PROMPT_TEMPLATE.format(content=f"Meeting transcript:\n{transcript}")
-                summary = llm_client.generate(prompt=prompt, temperature=0.3, max_tokens=1024)
+                summary = llm_client.generate(prompt=prompt, temperature=0.3, max_tokens=2048)
+                note = ""
             else:
                 # Long transcript — map-reduce
                 # Step 1: chunk transcript into ~3000 char segments
@@ -816,7 +817,7 @@ If a section has no content, write "None discussed."
                 logger.info(f"Long transcript ({len(transcript)} chars) — "
                       f"map-reduce with {len(chunks)} chunks")
 
-                # Step 2: summarize each chunk
+                # Step 2: summarize each chunk; parts with no text are left out
                 chunk_summaries = []
                 for idx, chunk in enumerate(chunks):
                     chunk_prompt = (
@@ -826,27 +827,60 @@ If a section has no content, write "None discussed."
                     )
                     try:
                         chunk_summary = llm_client.generate(
-                            prompt=chunk_prompt, temperature=0.3, max_tokens=512,
+                            prompt=chunk_prompt, temperature=0.3, max_tokens=2048,
                         )
-                        if chunk_summary and chunk_summary.strip():
-                            chunk_summaries.append(f"--- Part {idx + 1} ---\n{chunk_summary.strip()}")
-                            logger.info(f"Chunk {idx + 1}/{len(chunks)} summarized")
                     except Exception as e:
                         logger.warning(f"Chunk {idx + 1} summary failed: {e}")
-                        chunk_summaries.append(f"--- Part {idx + 1} ---\n(Summary failed)")
+                        continue
+                    if chunk_summary and chunk_summary.strip():
+                        chunk_summaries.append(
+                            (idx + 1, f"--- Part {idx + 1} ---\n{chunk_summary.strip()}")
+                        )
+                        logger.info(f"Chunk {idx + 1}/{len(chunks)} summarized")
+                    else:
+                        logger.warning(f"Chunk {idx + 1}/{len(chunks)} summary was empty")
 
-                # Step 3: combine chunk summaries into final structured summary
-                combined = "\n\n".join(chunk_summaries)
+                total = len(chunks)
+                missing = total - len(chunk_summaries)
+                if not chunk_summaries:
+                    logger.warning(f"No summary text for any of the {total} chunks")
+                    self._db.update_meeting_summary(
+                        meeting_id, "❌ Summary failed: no part of the meeting could be summarized"
+                    )
+                    return
+
+                # Step 3: combine whole parts, in order, up to 4000 chars (always the first part)
+                combined = chunk_summaries[0][1]
+                covered = total
+                for part_number, part_text in chunk_summaries[1:]:
+                    if len(combined) + 2 + len(part_text) > 4000:
+                        covered = part_number - 1
+                        logger.warning(f"Chunk summaries exceed 4000 chars; "
+                                       f"combining chunks 1-{covered} of {total}")
+                        break
+                    combined += "\n\n" + part_text
                 prompt = FINAL_PROMPT_TEMPLATE.format(
-                    content=f"Combined meeting summaries:\n{combined[:4000]}"
+                    content=f"Combined meeting summaries:\n{combined}"
                 )
-                summary = llm_client.generate(prompt=prompt, temperature=0.3, max_tokens=1024)
+                summary = llm_client.generate(prompt=prompt, temperature=0.3, max_tokens=2048)
+
+                facts = []
+                if covered < total:
+                    facts.append(f"covers only the first {covered} of {total} parts "
+                                 "of this meeting")
+                if missing:
+                    facts.append(f"is missing {missing} of {total} parts "
+                                 "that could not be summarized")
+                note = f"\n\nNote: this summary {' and '.join(facts)}." if facts else ""
 
             if summary and summary.strip():
-                self._db.update_meeting_summary(meeting_id, summary.strip())
+                self._db.update_meeting_summary(meeting_id, summary.strip() + note)
                 logger.info(f"Meeting summary generated ({len(summary)} chars)")
             else:
                 logger.warning("Empty summary from Gemma")
+                self._db.update_meeting_summary(
+                    meeting_id, "❌ Summary failed: the model returned an empty summary"
+                )
         except Exception as e:
             logger.error(f"Summary generation failed: {e}")
             self._db.update_meeting_summary(
