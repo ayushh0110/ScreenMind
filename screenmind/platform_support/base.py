@@ -43,7 +43,8 @@ class PlatformAdapter(ABC):
         Returns:
             Tuple of (text_content, extraction_method)
             - text_content: Extracted text or None
-            - extraction_method: "a11y", "none", etc.
+            - extraction_method: "a11y", "a11y-partial" (the main content may be
+              missing, so OCR is needed as well) or "none"
         """
         ...
 

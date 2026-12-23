@@ -34,7 +34,7 @@ keyring>=25.0
 sentence-transformers==3.3.1
 easyocr==1.7.2
 
-# ── Optional: Windows Accessibility ──
+# ── Windows: accessibility text ──
 uiautomation==2.0.18 ; sys_platform == "win32"
 
 # ── macOS: window detection (Quartz) + accessibility text ──

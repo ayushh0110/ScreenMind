@@ -36,6 +36,7 @@ from PIL import Image
 
 from screenmind.config import settings
 from screenmind.engine.analyzer import GemmaAnalyzer
+from screenmind.engine.browsers import is_browser
 from screenmind.engine.dev_context import DevContextDetector
 from screenmind.engine.embedder import Embedder
 from screenmind.engine.llm_client import InferenceCancelled
@@ -379,7 +380,10 @@ class AnalysisWorker:
                 'memory usage', 'sleeping', 'extensions',
             ]
             a11y_is_content = False
-            if a11y_text and len(a11y_text.strip()) > 100:
+            # The markers are English, and from a browser only its buttons and tabs
+            # are read, not the page
+            if (a11y_text and len(a11y_text.strip()) > 100
+                    and not capture.a11y_partial and not is_browser(capture.app_name)):
                 a11y_lower = a11y_text.lower()
                 chrome_hits = sum(1 for m in CHROME_MARKERS if m in a11y_lower)
                 # 3+ chrome markers = it's window UI, not app content
@@ -422,6 +426,10 @@ class AnalysisWorker:
                         else:
                             ocr_text = ocr_raw
                             text_method = "ocr"
+
+            # OCR isn't installed or found nothing: keep what was read
+            if not ocr_text:
+                ocr_text = a11y_text
 
             # 3c. Sensitive data filter — redact before AI + storage. The OCR
             #     boxes are stored too (search highlighting) and organized_text
