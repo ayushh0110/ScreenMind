@@ -36,3 +36,16 @@ def get_active_app_name() -> Optional[str]:
         return adapter().get_active_app_name()
     except Exception:
         return None
+
+
+def get_active_window_handle() -> Optional[int]:
+    """
+    Get the native handle of the active window.
+
+    Returns:
+        Window handle (the app's process ID on macOS), or None if detection fails.
+    """
+    try:
+        return adapter().get_foreground_window_handle()
+    except Exception:
+        return None

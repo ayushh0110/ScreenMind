@@ -5,7 +5,9 @@ Uses Win32 APIs (ctypes) for window detection and UI Automation for a11y.
 
 import logging
 import os
+import re
 import sys
+import threading
 import time
 from typing import Optional, Tuple
 
@@ -16,6 +18,23 @@ logger = logging.getLogger("screenmind.platform_support.windows")
 # A helper window in every Chromium app (Edge, VS Code, Slack...), not text on the screen
 _CHROMIUM_HELPER = "Chrome Legacy Window"
 
+# The address bar in Chrome and Edge. It leaves out "https://" (and "http://")
+_ADDRESS_BAR = "OmniboxViewViews"
+_BARE_ADDRESS = re.compile(
+    r"(?:(localhost|\d+(?:\.\d+){3})|[\w-]+(?:\.[\w-]+)+)(?::\d+)?(?:[/?#]\S*)?", re.IGNORECASE)
+
+# How long reading a window may take
+_READ_SECONDS = 3
+
+
+def _full_address(shown: str) -> str:
+    """Make "github.com/user" "https://github.com/user", so it's recognized as the
+    page's address. Anything else in the bar (a search, about:blank) stays as is."""
+    match = _BARE_ADDRESS.fullmatch(shown)
+    if not match:
+        return shown
+    return ("http://" if match[1] else "https://") + shown
+
 
 class WindowsAdapter(PlatformAdapter):
     """Windows implementation using ctypes + UI Automation."""
@@ -24,6 +43,7 @@ class WindowsAdapter(PlatformAdapter):
         self._a11y_initialized = False
         self._uia = None
         self._a11y_available = True
+        self._reader: Optional[threading.Thread] = None
 
     @property
     def platform_name(self) -> str:
@@ -99,6 +119,7 @@ class WindowsAdapter(PlatformAdapter):
 
         try:
             import uiautomation as auto
+            auto.GetRootControl()  # Connects to UI Automation, for all reader threads
             self._uia = auto
             logger.debug("Windows UI Automation initialized")
         except Exception as e:
@@ -111,54 +132,56 @@ class WindowsAdapter(PlatformAdapter):
         return self._a11y_available
 
     def extract_a11y_text(self, hwnd: Optional[int] = None) -> Tuple[Optional[str], str]:
-        """Extract text using Windows UI Automation."""
+        """Extract text using Windows UI Automation.
+
+        That gives names and values, but not what's written in Word, for example,
+        or on a web page. So the method is "a11y-partial": OCR is needed as well.
+        """
         if not self._a11y_available:
             return None, "none"
 
         self._ensure_a11y_init()
-        if not self._uia:
+        hwnd = hwnd or self.get_foreground_window_handle()
+        if not self._uia or not hwnd or self._is_frozen(hwnd):
             return None, "none"
 
-        try:
-            start = time.time()
-            text = self._extract_uiautomation(hwnd)
-            elapsed = time.time() - start
-
-            if text and len(text.strip()) > 20:
-                lines = [l for l in text.strip().split('\n') if l.strip()]
-                logger.debug(f"Extracted {len(lines)} text elements in {elapsed:.2f}s")
-                return text.strip(), "a11y"
-            else:
-                return None, "none"
-
-        except Exception as e:
-            logger.error(f"Extraction failed: {e}")
+        # A program that freezes while it's read never answers, so a thread does
+        # the reading. While one still waits for an answer, OCR does the work
+        if self._reader and self._reader.is_alive():
             return None, "none"
+        start = time.monotonic()
+        texts = []
+        self._reader = threading.Thread(
+            target=self._read_window, args=(hwnd, texts, start + _READ_SECONDS),
+            name="a11y-reader", daemon=True)
+        self._reader.start()
+        self._reader.join(_READ_SECONDS)
 
-    def _extract_uiautomation(self, hwnd: Optional[int] = None) -> Optional[str]:
-        """Extract text using the uiautomation library."""
-        auto = self._uia
+        text = "\n".join(texts).strip()
+        if len(text) <= 20:
+            return None, "none"
+        logger.debug(f"Extracted {len(texts)} text elements in {time.monotonic() - start:.2f}s")
+        return text, "a11y-partial"
 
+    def _is_frozen(self, hwnd: int) -> bool:
+        """Whether the window has stopped responding, by Windows' own measure (5s)."""
         try:
-            if hwnd:
-                window = auto.ControlFromHandle(hwnd)
-            else:
-                window = auto.GetForegroundControl()
-
-            if not window:
-                return None
-
-            texts = []
-            self._walk_tree(window, texts, depth=0, max_depth=8)
-
-            return '\n'.join(texts) if texts else None
-
+            import ctypes
+            return bool(ctypes.windll.user32.IsHungAppWindow(hwnd))
         except Exception:
-            return None
+            return False
 
-    def _walk_tree(self, control, texts: list, depth: int, max_depth: int = 8):
+    def _read_window(self, hwnd: int, texts: list, deadline: float):
+        """Add the window's text to texts. Runs in its own thread."""
+        try:
+            with self._uia.UIAutomationInitializerInThread():
+                self._walk_tree(self._uia.ControlFromHandle(hwnd), texts, deadline)
+        except Exception as e:
+            logger.debug(f"Extraction failed: {e}")
+
+    def _walk_tree(self, control, texts: list, deadline: float, depth: int = 0, max_depth: int = 8):
         """Recursively walk the UI Automation tree and extract text."""
-        if depth > max_depth:
+        if depth > max_depth or time.monotonic() > deadline:
             return
 
         try:
@@ -171,14 +194,18 @@ class WindowsAdapter(PlatformAdapter):
             try:
                 value = control.GetValuePattern().Value
                 if value and value.strip() and value.strip() != name:
-                    texts.append(value.strip())
+                    value = value.strip()
+                    # With the cursor in it, it may be a search being typed
+                    if control.ClassName == _ADDRESS_BAR and not control.HasKeyboardFocus:
+                        value = _full_address(value)
+                    texts.append(value)
             except Exception:
                 pass
 
             children = control.GetChildren()
             if children:
                 for child in children:
-                    self._walk_tree(child, texts, depth + 1, max_depth)
+                    self._walk_tree(child, texts, deadline, depth + 1, max_depth)
                     if len(texts) > 500:
                         return
 

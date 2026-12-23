@@ -741,6 +741,7 @@ class TestAnalysisWorkerProcess:
             {"box": [[10, 40], [300, 40], [300, 60], [10, 60]], "text": "Page body text", "conf": 0.9},
         ])
         capture.a11y_text = a11y_text
+        capture.app_name = "notepad"
 
     async def test_native_app_a11y_text_skips_ocr(self, worker, capture, db):
         a11y_text = ("Meeting notes for Thursday\nAgenda: budget review and hiring plan\n"
@@ -773,6 +774,33 @@ class TestAnalysisWorkerProcess:
         assert worker._ocr.extract_text_with_boxes.call_count == 0
         _, row = self._stored_text(db, capture.activity_id)
         assert row["ocr_text"] == a11y_text
+
+    # A German browser: none of the English words that give window buttons away
+    GERMAN_UI = ("Nachrichten - Google Chrome\nMinimieren\nMaximieren\nSchließen\nNeuer Tab\nZurück\nVorwärts\n"
+                 "Aktualisieren\nAdress- und Suchleiste\nhttps://news.example/heute\nErweiterungen")
+
+    @pytest.mark.parametrize("app_name, partial", [("chrome", False), ("WINWORD", True)])
+    async def test_ocr_runs_when_the_content_may_be_missing(self, worker, capture, db, app_name, partial):
+        assert len(self.GERMAN_UI) > 100
+        self._with_a11y_text(worker, capture, self.GERMAN_UI)
+        capture.app_name, capture.a11y_partial = app_name, partial
+        await worker._process(capture)
+
+        _, row = self._stored_text(db, capture.activity_id)
+        assert "Page body text" in row["ocr_text"] and "Neuer Tab" in row["ocr_text"]
+        assert row["active_url"] == "https://news.example/heute"
+
+    @pytest.mark.parametrize("installed", [True, False])
+    async def test_a11y_text_is_kept_without_ocr_text(self, worker, capture, db, installed):
+        """OCR not installed, or it found nothing."""
+        self._with_a11y_text(worker, capture, self.GERMAN_UI)
+        capture.a11y_partial = True
+        worker._ocr.is_available = installed
+        worker._ocr.extract_text_with_boxes.return_value = ("", [])
+        await worker._process(capture)
+
+        _, row = self._stored_text(db, capture.activity_id)
+        assert row["ocr_text"] == self.GERMAN_UI
 
 
 class TestBackfillBackoff:
@@ -972,3 +1000,25 @@ class TestBookmarkBlockedApps:
         await worker._do_bookmark_capture()
         worker._screen.capture.assert_called_once()
         assert worker._queue.qsize() == 1
+
+    async def test_text_of_the_window_that_was_checked(self, worker, window):
+        """Not of the one in front by the time the screenshot is saved."""
+        window["app"] = "Code"
+        worker._a11y = MagicMock(is_available=True)
+        worker._a11y.extract_text.return_value = ("def main():", "a11y-partial")
+        with patch("screenmind.workers.capture_worker.get_active_window_handle", side_effect=[42, 99]):
+            await worker._do_bookmark_capture()
+        worker._a11y.extract_text.assert_called_once_with(42)
+        result = worker._queue.get_nowait()
+        assert (result.a11y_text, result.a11y_partial) == ("def main():", True)
+
+    async def test_no_text_if_blocked_app_comes_to_front_meanwhile(self, worker, window):
+        window["app"] = "Code"
+        worker._a11y = MagicMock(is_available=True)
+
+        def read(hwnd):
+            window["app"] = "1Password"
+            return "all my passwords", "a11y"
+        worker._a11y.extract_text.side_effect = read
+        await worker._do_bookmark_capture()
+        assert worker._queue.get_nowait().a11y_text is None
