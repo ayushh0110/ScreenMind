@@ -13,6 +13,9 @@ from screenmind.platform_support.base import PlatformAdapter
 
 logger = logging.getLogger("screenmind.platform_support.windows")
 
+# A helper window in every Chromium app (Edge, VS Code, Slack...), not text on the screen
+_CHROMIUM_HELPER = "Chrome Legacy Window"
+
 
 class WindowsAdapter(PlatformAdapter):
     """Windows implementation using ctypes + UI Automation."""
@@ -98,32 +101,27 @@ class WindowsAdapter(PlatformAdapter):
             import uiautomation as auto
             self._uia = auto
             logger.debug("Windows UI Automation initialized")
-        except ImportError:
-            try:
-                self._uia = None
-                logger.warning("uiautomation not available, trying ctypes fallback")
-            except Exception:
-                self._a11y_available = False
-                logger.warning("Accessibility API not available on this system")
+        except Exception as e:
+            # Leave it to OCR. Child window titles are no substitute: they are
+            # never what's on the page, but would be taken for it
+            self._a11y_available = False
+            logger.warning(f"uiautomation not available, using OCR only: {e}")
 
     def is_a11y_available(self) -> bool:
         return self._a11y_available
 
     def extract_a11y_text(self, hwnd: Optional[int] = None) -> Tuple[Optional[str], str]:
-        """Extract text using Windows UI Automation or ctypes fallback."""
+        """Extract text using Windows UI Automation."""
         if not self._a11y_available:
             return None, "none"
 
         self._ensure_a11y_init()
+        if not self._uia:
+            return None, "none"
 
         try:
             start = time.time()
-
-            if self._uia:
-                text = self._extract_uiautomation(hwnd)
-            else:
-                text = self._extract_ctypes(hwnd)
-
+            text = self._extract_uiautomation(hwnd)
             elapsed = time.time() - start
 
             if text and len(text.strip()) > 20:
@@ -165,7 +163,7 @@ class WindowsAdapter(PlatformAdapter):
 
         try:
             name = control.Name
-            if name and name.strip() and len(name.strip()) > 1:
+            if name and len(name.strip()) > 1 and name.strip() != _CHROMIUM_HELPER:
                 text = name.strip()
                 if text not in texts[-5:] if texts else True:
                     texts.append(text)
@@ -186,39 +184,3 @@ class WindowsAdapter(PlatformAdapter):
 
         except Exception:
             pass
-
-    def _extract_ctypes(self, hwnd: Optional[int] = None) -> Optional[str]:
-        """Fallback: Extract text using raw Win32 APIs via ctypes."""
-        try:
-            import ctypes
-            from ctypes import wintypes
-            user32 = ctypes.windll.user32
-
-            if hwnd is None:
-                hwnd = user32.GetForegroundWindow()
-
-            if not hwnd:
-                return None
-
-            texts = []
-
-            WNDENUMPROC = ctypes.WINFUNCTYPE(
-                wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
-            )
-
-            def enum_callback(child_hwnd, _lparam):
-                length = user32.GetWindowTextLengthW(child_hwnd)
-                if length > 0:
-                    buf = ctypes.create_unicode_buffer(length + 1)
-                    user32.GetWindowTextW(child_hwnd, buf, length + 1)
-                    text = buf.value.strip()
-                    if text and len(text) > 1:
-                        texts.append(text)
-                return len(texts) < 300
-
-            user32.EnumChildWindows(hwnd, WNDENUMPROC(enum_callback), 0)
-
-            return '\n'.join(texts) if texts else None
-
-        except Exception:
-            return None
