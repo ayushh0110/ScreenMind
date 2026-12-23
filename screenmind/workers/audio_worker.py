@@ -232,6 +232,7 @@ class AudioWorker:
         self._pending_meeting_app: Optional[str] = None
         self._pending_in_browser: bool = False
         self._silence_logged_app: Optional[str] = None  # avoid repeating "no voice" logs
+        self._sys_audio_warned = False  # system-audio open failure logged this meeting
 
         # Confirmation state — require multiple consecutive voice probes
         self._consecutive_voice_probes: int = 0
@@ -240,6 +241,7 @@ class AudioWorker:
         # Audio config
         self._sample_rate = 16000  # Gemma audio encoder expects 16kHz
         self._chunk_duration = 15  # seconds per transcription chunk
+        self._input_rates: dict[int, Tuple[str, int]] = {}  # index -> (name, rate)
 
         # Check transcription backend availability
         self._init_transcription()
@@ -393,9 +395,9 @@ class AudioWorker:
 
             # ── 2. Probe system audio (loopback) ──────────────────────
             if not detected:
+                loopback_id = None
                 try:
                     devices = sd.query_devices()
-                    loopback_id = None
                     for i, d in enumerate(devices):
                         name = d.get("name", "").lower()
                         if ("loopback" in name or "stereo mix" in name) \
@@ -404,8 +406,12 @@ class AudioWorker:
                             break
 
                     if loopback_id is not None:
+                        # RMS is a per-sample mean, so the threshold holds at any rate.
+                        rate = self._pick_input_rate(
+                            sd, loopback_id, self._sample_rate, d["default_samplerate"]
+                        )
                         sys_audio = sd.rec(
-                            samples, samplerate=self._sample_rate,
+                            int(PROBE_DURATION * rate), samplerate=rate,
                             channels=1, dtype="float32",
                             device=loopback_id,
                         )
@@ -415,7 +421,8 @@ class AudioWorker:
                             detected = True
                             logger.info(f"System audio detected (RMS={rms:.4f})")
                 except Exception:
-                    pass  # Loopback not available — mic-only probe is fine
+                    # Loopback not available — mic-only probe is fine
+                    self._forget_input_rate(loopback_id)
 
         except ImportError:
             logger.debug("sounddevice not available for audio probe")
@@ -476,6 +483,8 @@ class AudioWorker:
         self._session_start = datetime.now()
         self._session_transcript = []
         self._last_meeting_app_seen = time.time()
+        self._sys_audio_warned = False
+        self._input_rates.clear()  # each meeting asks the devices afresh
 
         # Resolve process names for process-alive checks
         self._meeting_process = None if in_browser else _meeting_process_names(app_name)
@@ -615,28 +624,41 @@ class AudioWorker:
                             logger.debug(f"Mic record error: {e}")
 
                     def record_sys():
+                        device_name = loopback_id
                         try:
+                            device = sd.query_devices(loopback_id)
+                            device_name = device["name"]
+                            rate = self._pick_input_rate(
+                                sd, loopback_id, self._sample_rate, device["default_samplerate"]
+                            )
+                            sys_samples = int(self._chunk_duration * rate)
                             # Use a separate InputStream for system audio
-                            buf = np.zeros((samples, 1), dtype="float32")
+                            buf = np.zeros((sys_samples, 1), dtype="float32")
                             pos = [0]
                             def callback(indata, frames, time_info, status):
-                                end = min(pos[0] + frames, samples)
+                                end = min(pos[0] + frames, sys_samples)
                                 n = end - pos[0]
                                 buf[pos[0]:end] = indata[:n]
                                 pos[0] = end
                             with sd.InputStream(
-                                device=loopback_id, samplerate=self._sample_rate,
+                                device=loopback_id, samplerate=rate,
                                 channels=1, dtype="float32", callback=callback
                             ):
                                 # Wait for recording to complete or stop signal
                                 start = time.time()
-                                while pos[0] < samples and not self._stop_recording.is_set():
+                                while pos[0] < sys_samples and not self._stop_recording.is_set():
                                     time.sleep(0.05)
                                     if time.time() - start > self._chunk_duration + 2:
                                         break
-                            sys_buf["data"] = buf[:pos[0]]
-                        except Exception:
-                            pass  # Loopback not available
+                            sys_buf["data"] = self._resample_audio(
+                                buf[:pos[0]].flatten(), rate, self._sample_rate
+                            )
+                        except Exception as e:
+                            self._forget_input_rate(loopback_id)
+                            if not self._sys_audio_warned:
+                                self._sys_audio_warned = True
+                                logger.warning(f"System audio device {device_name} could not "
+                                               f"be recorded, using mic only: {e}")
 
                     mic_thread = threading.Thread(target=record_mic, daemon=True)
                     sys_thread = threading.Thread(target=record_sys, daemon=True)
@@ -716,6 +738,48 @@ class AudioWorker:
             pass
         logger.info("No system audio loopback found — mic only")
         return None
+
+    def _pick_input_rate(
+        self, sd, device: int, preferred: int, default_rate: float
+    ) -> int:
+        """Return `preferred` if the device accepts it, else the device's own rate.
+
+        The choice is remembered for the device's index and name, so reopening the
+        same device does not ask it again, while a different device at that index is
+        asked.
+        """
+        name = sd.query_devices(device)["name"]
+        remembered = self._input_rates.get(device)
+        if remembered is not None and remembered[0] == name:
+            return remembered[1]
+        try:
+            sd.check_input_settings(
+                device=device, samplerate=preferred, channels=1, dtype="float32"
+            )
+            rate = preferred
+        except sd.PortAudioError:
+            rate = int(default_rate)
+        self._input_rates[device] = (name, rate)
+        return rate
+
+    def _forget_input_rate(self, device: Optional[int]) -> None:
+        """Forget the device's rate after a failed open, so it is asked again."""
+        self._input_rates.pop(device, None)
+
+    @staticmethod
+    def _resample_audio(audio: np.ndarray, rate: int, target: int) -> np.ndarray:
+        """Convert 1-D audio recorded at `rate` to `target` Hz."""
+        if rate == target or len(audio) == 0:
+            return audio
+        if rate > target:
+            # Low-pass below the new Nyquist so content above 8 kHz does not fold into speech.
+            cutoff = 0.875 * (target / 2) / rate
+            taps = np.arange(-50, 51)
+            kernel = 2 * cutoff * np.sinc(2 * cutoff * taps) * np.hamming(len(taps))
+            audio = np.convolve(audio, kernel / kernel.sum(), mode="same")
+        n_out = int(round(len(audio) * target / rate))
+        positions = np.arange(n_out) * (rate / target)
+        return np.interp(positions, np.arange(len(audio)), audio).astype(np.float32)
 
     @staticmethod
     def _normalize_audio(audio: np.ndarray) -> np.ndarray:
