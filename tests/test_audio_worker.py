@@ -306,6 +306,12 @@ class TestSuspended:
 
 # ── System audio sample rate ───────────────────────────────────────────
 
+@pytest.fixture(autouse=True)
+def no_real_loopback(monkeypatch):
+    """Never record this computer's sound; TestLoopback turns a fake one on."""
+    monkeypatch.setattr(aw.system_audio, "is_supported", lambda: False)
+
+
 SYS_DEVICE = 1
 CHUNK_SECONDS = 2
 
@@ -343,7 +349,7 @@ class FakeSoundDevice:
     def rec(self, frames, samplerate=None, channels=1, dtype=None, device=None):
         self.recs.append({"frames": frames, "samplerate": samplerate, "device": device})
         self._check(device, samplerate)
-        level = 0.5 if device == SYS_DEVICE else 0.0
+        level = 0.5 if device == SYS_DEVICE and channels == 2 else 0.0
         return np.full((frames, channels), level, dtype="float32")
 
     def wait(self):
@@ -356,7 +362,9 @@ class FakeSoundDevice:
     def InputStream(self, **kwargs):
         self.streams.append(kwargs)
         self._check(kwargs["device"], kwargs["samplerate"])
-        block = np.full((1024, 1), 0.5, dtype="float32")
+        # Like some Realtek drivers: a mono stream opens but delivers silence
+        level = 0.5 if kwargs["channels"] == 2 else 0.0
+        block = np.full((1024, kwargs["channels"]), level, dtype="float32")
         for _ in range(0, int(kwargs["samplerate"] * CHUNK_SECONDS) + 1024, 1024):
             kwargs["callback"](block, len(block), None, None)
         yield
@@ -388,6 +396,7 @@ class TestSystemAudioRate:
         others = record_chunks(worker, fake, monkeypatch)
         assert fake.streams[-1]["samplerate"] == 48000
         assert len(others) == 1
+        assert np.abs(others[0]).max() > 0.1  # stereo open; mono would be silent
 
     def test_reopened_device_is_not_asked_for_its_rate_again(self, worker, monkeypatch):
         fake = FakeSoundDevice(sys_rates={48000}, default_rate=48000)
@@ -396,7 +405,7 @@ class TestSystemAudioRate:
         assert [stream["samplerate"] for stream in fake.streams] == [48000] * 3
         assert len(others) == 3
         fake.check_input_settings.assert_called_once_with(
-            device=SYS_DEVICE, samplerate=16000, channels=1, dtype="float32"
+            device=SYS_DEVICE, samplerate=16000, channels=2, dtype="float32"
         )
 
     def test_rate_that_stops_working_is_asked_for_again(self, worker, monkeypatch):
@@ -476,7 +485,7 @@ class TestSystemAudioRate:
     def test_device_accepting_16k_is_opened_as_today(self, worker, monkeypatch):
         fake = FakeSoundDevice(sys_rates={16000, 48000}, default_rate=48000)
         others = record_chunks(worker, fake, monkeypatch)
-        assert fake.streams == [{"device": SYS_DEVICE, "samplerate": 16000, "channels": 1,
+        assert fake.streams == [{"device": SYS_DEVICE, "samplerate": 16000, "channels": 2,
                                  "dtype": "float32", "callback": ANY}]
         assert len(others[0]) == CHUNK_SECONDS * 16000
 
@@ -501,3 +510,98 @@ class TestSystemAudioRate:
         assert len(warnings) == 1
         assert "Stereo Mix" in warnings[0]
         assert "Invalid sample rate" in warnings[0]
+
+
+class TestLoopback:
+    """Windows reads the output device itself; Stereo Mix is only the fallback."""
+
+    @pytest.fixture
+    def fake(self, monkeypatch):
+        fake = FakeSoundDevice(sys_rates={48000}, default_rate=48000)
+        monkeypatch.setitem(sys.modules, "sounddevice", fake)
+        monkeypatch.setattr(aw.system_audio, "is_supported", lambda: True)
+        return fake
+
+    @staticmethod
+    def played(level):
+        return lambda seconds, rate=16000, stop=None: np.full(int(seconds * rate), level, "float32")
+
+    def test_call_sound_is_recorded_without_stereo_mix(self, worker, fake, monkeypatch):
+        monkeypatch.setattr(aw.system_audio, "record", self.played(0.3))
+        monkeypatch.setattr(worker, "_find_loopback_device", lambda sd: None)
+        others = record_chunks(worker, fake, monkeypatch)
+        assert [len(a) for a in others] == [CHUNK_SECONDS * 16000]
+        assert fake.streams == []
+
+    def test_probe_hears_the_call(self, worker, fake, monkeypatch):
+        monkeypatch.setattr(aw.system_audio, "record", self.played(0.3))
+        worker._do_audio_probe()
+        assert worker._consecutive_voice_probes == 1
+
+    def test_probe_trusts_a_silent_loopback(self, worker, fake, monkeypatch):
+        monkeypatch.setattr(aw.system_audio, "record", self.played(0.0))
+        worker._do_audio_probe()
+        assert worker._consecutive_voice_probes == 0
+        assert all(rec["device"] != SYS_DEVICE for rec in fake.recs)
+
+    def test_failed_loopback_falls_back_to_stereo_mix(self, worker, fake, monkeypatch, caplog):
+        monkeypatch.setattr(aw.system_audio, "record", MagicMock(side_effect=OSError("no output")))
+        with caplog.at_level(logging.WARNING, logger="screenmind.workers.audio_worker"):
+            others = record_chunks(worker, fake, monkeypatch, chunks=2)
+        assert len(others) == 2
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "no output" in warnings[0]
+
+
+class TestSilence:
+    """Background noise must not reach the model, which would answer it with made-up text."""
+
+    NOISE = 0.0011  # a quiet room on a real headset mic
+
+    @pytest.fixture
+    def heard(self, worker, monkeypatch):
+        """The WAV clips sent to the model."""
+        clips = []
+
+        def transcribe(audio_bytes, **kwargs):
+            clips.append(audio_bytes)
+            return "(No audio provided for transcription.)"
+
+        monkeypatch.setattr("screenmind.engine.llm_client.transcribe_audio", transcribe)
+        return clips
+
+    def noise(self, seconds=15):
+        rng = np.random.default_rng(0)
+        return rng.normal(0, self.NOISE, seconds * 16000).astype("float32")
+
+    def test_background_noise_is_silence(self, worker, heard):
+        assert worker._transcribe_chunk(self.noise()) is False
+        assert heard == []
+        assert worker._session_transcript == []
+
+    def test_a_few_quiet_words_are_kept(self, worker, heard):
+        audio = self.noise()
+        t = np.arange(16000) / 16000
+        audio[80000:96000] += (0.007 * np.sin(2 * np.pi * 200 * t)).astype("float32")
+        assert worker._transcribe_chunk(audio) is True
+        assert len(heard) == 1
+
+    def test_quiet_speech_is_still_raised_for_the_model(self, worker, heard):
+        t = np.arange(32000) / 16000
+        worker._transcribe_chunk((0.01 * np.sin(2 * np.pi * 200 * t)).astype("float32"))
+        samples = np.frombuffer(heard[0][44:], dtype="<i2")
+        assert np.abs(samples).max() == pytest.approx(0.85 * 32767, rel=0.01)
+
+    def test_noise_does_not_keep_a_meeting_going(self, worker, heard, monkeypatch):
+        fake = FakeSoundDevice(sys_rates={48000}, default_rate=48000)
+        fake.rec = lambda frames, **kwargs: self.noise(2)[:frames].reshape(-1, 1)
+        monkeypatch.setitem(sys.modules, "sounddevice", fake)
+        monkeypatch.setattr(worker, "_find_loopback_device", lambda sd: None)
+        monkeypatch.setattr(aw.time, "sleep", lambda seconds: None)
+        worker._chunk_duration = 2
+        stopped = []
+        monkeypatch.setattr(worker, "_stop_meeting", lambda: stopped.append(True))
+        worker._recording_loop()
+        assert stopped == [True]
+        assert heard == []

@@ -59,6 +59,9 @@ dependencies = [
     # Audio / Meeting Transcription
     "sounddevice>=0.5,<1.0",
 
+    # System audio on Windows (WASAPI loopback)
+    "comtypes>=1.4,<2.0; sys_platform == 'win32'",
+
     # Encryption (optional but included by default)
     "cryptography>=41.0,<50.0",
     "keyring>=23.0",

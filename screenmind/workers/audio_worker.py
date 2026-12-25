@@ -18,6 +18,7 @@ from typing import List, Optional, Set, Tuple
 
 import numpy as np
 
+from screenmind.capture import system_audio
 from screenmind.config import settings
 from screenmind.engine.browsers import browser_label, is_browser
 from screenmind.storage.database import Database
@@ -33,6 +34,7 @@ MEETING_GRACE_PERIOD = 300  # 5 min — fallback for browser-based meetings
 PROBE_DURATION = 2       # seconds of audio to sample per device
 PROBE_COOLDOWN = 5       # seconds between probes when meeting app is in foreground
 PROBE_RMS_THRESHOLD = 0.008  # minimum RMS energy to count as "voice detected" (lowered for Discord/earphone setups)
+SILENCE_RMS_THRESHOLD = 0.003  # a chunk whose loudest half second is quieter is silence
 SILENCE_AUTO_STOP_CHUNKS = 3  # stop meeting after N consecutive silent chunks (both mic+sys)
 
 # Confirmation probing — avoid false triggers from notification sounds or ambient noise
@@ -393,8 +395,20 @@ class AudioWorker:
             except Exception as e:
                 logger.debug(f"Mic probe failed: {e}")
 
-            # ── 2. Probe system audio (loopback) ──────────────────────
-            if not detected:
+            # ── 2. Probe system audio (WASAPI loopback, else Stereo Mix) ──
+            loopback_ok = False
+            if not detected and system_audio.is_supported():
+                try:
+                    sys_audio = system_audio.record(PROBE_DURATION, self._sample_rate)
+                    loopback_ok = True
+                    rms = np.sqrt(np.mean(sys_audio ** 2))
+                    if rms > PROBE_RMS_THRESHOLD:
+                        detected = True
+                        logger.info(f"System audio detected (RMS={rms:.4f})")
+                except Exception as e:
+                    self._warn_system_audio("WASAPI loopback", e)
+
+            if not detected and not loopback_ok:
                 loopback_id = None
                 try:
                     devices = sd.query_devices()
@@ -412,7 +426,7 @@ class AudioWorker:
                         )
                         sys_audio = sd.rec(
                             int(PROBE_DURATION * rate), samplerate=rate,
-                            channels=1, dtype="float32",
+                            channels=self._input_channels(d), dtype="float32",
                             device=loopback_id,
                         )
                         sd.wait()
@@ -420,9 +434,10 @@ class AudioWorker:
                         if rms > PROBE_RMS_THRESHOLD:
                             detected = True
                             logger.info(f"System audio detected (RMS={rms:.4f})")
-                except Exception:
+                except Exception as e:
                     # Loopback not available — mic-only probe is fine
                     self._forget_input_rate(loopback_id)
+                    self._warn_system_audio("Stereo Mix", e)
 
         except ImportError:
             logger.debug("sounddevice not available for audio probe")
@@ -594,7 +609,8 @@ class AudioWorker:
             logger.warning("sounddevice not installed — cannot record")
             return
 
-        # Find system loopback device once (not every chunk)
+        # Find the Stereo Mix / loopback input once (not every chunk). On Windows
+        # it is only the fallback: system_audio reads the output device itself.
         loopback_id = self._find_loopback_device(sd)
 
 
@@ -608,7 +624,7 @@ class AudioWorker:
                 sys_audio = None
 
                 # ── Record mic + system audio in parallel ─────────
-                if loopback_id is not None:
+                if loopback_id is not None or system_audio.is_supported():
                     # Use threads to record both simultaneously
                     mic_buf = {"data": None}
                     sys_buf = {"data": None}
@@ -624,6 +640,16 @@ class AudioWorker:
                             logger.debug(f"Mic record error: {e}")
 
                     def record_sys():
+                        if system_audio.is_supported():
+                            try:
+                                sys_buf["data"] = system_audio.record(
+                                    self._chunk_duration, self._sample_rate, self._stop_recording
+                                )
+                                return
+                            except Exception as e:
+                                self._warn_system_audio("WASAPI loopback", e)
+                        if loopback_id is None:
+                            return
                         device_name = loopback_id
                         try:
                             device = sd.query_devices(loopback_id)
@@ -633,7 +659,8 @@ class AudioWorker:
                             )
                             sys_samples = int(self._chunk_duration * rate)
                             # Use a separate InputStream for system audio
-                            buf = np.zeros((sys_samples, 1), dtype="float32")
+                            channels = self._input_channels(device)
+                            buf = np.zeros((sys_samples, channels), dtype="float32")
                             pos = [0]
                             def callback(indata, frames, time_info, status):
                                 end = min(pos[0] + frames, sys_samples)
@@ -642,7 +669,7 @@ class AudioWorker:
                                 pos[0] = end
                             with sd.InputStream(
                                 device=loopback_id, samplerate=rate,
-                                channels=1, dtype="float32", callback=callback
+                                channels=channels, dtype="float32", callback=callback
                             ):
                                 # Wait for recording to complete or stop signal
                                 start = time.time()
@@ -651,14 +678,11 @@ class AudioWorker:
                                     if time.time() - start > self._chunk_duration + 2:
                                         break
                             sys_buf["data"] = self._resample_audio(
-                                buf[:pos[0]].flatten(), rate, self._sample_rate
+                                buf[:pos[0]].mean(axis=1), rate, self._sample_rate
                             )
                         except Exception as e:
                             self._forget_input_rate(loopback_id)
-                            if not self._sys_audio_warned:
-                                self._sys_audio_warned = True
-                                logger.warning(f"System audio device {device_name} could not "
-                                               f"be recorded, using mic only: {e}")
+                            self._warn_system_audio(device_name, e)
 
                     mic_thread = threading.Thread(target=record_mic, daemon=True)
                     sys_thread = threading.Thread(target=record_sys, daemon=True)
@@ -703,9 +727,9 @@ class AudioWorker:
                 mic_had_speech = False
                 sys_had_speech = False
                 if mic_audio is not None and len(mic_audio) > self._sample_rate:
-                    mic_had_speech = self._transcribe_chunk(self._normalize_audio(mic_audio), speaker="You")
+                    mic_had_speech = self._transcribe_chunk(mic_audio, speaker="You")
                 if sys_audio is not None and len(sys_audio) > self._sample_rate:
-                    sys_had_speech = self._transcribe_chunk(self._normalize_audio(sys_audio), speaker="Others")
+                    sys_had_speech = self._transcribe_chunk(sys_audio, speaker="Others")
 
                 # ── Silence-based auto-stop ───────────────────────
                 # If both mic AND system are silent, user likely left the call
@@ -736,8 +760,17 @@ class AudioWorker:
                     return i
         except Exception:
             pass
-        logger.info("No system audio loopback found — mic only")
+        logger.info("No Stereo Mix or loopback input device found")
         return None
+
+    @staticmethod
+    def _input_channels(device: dict) -> int:
+        """Channels to open a system-audio device with: stereo when it has it.
+
+        Some Realtek Stereo Mix drivers accept a mono stream without an error
+        but never fill its buffer. The channels are mixed to mono afterwards.
+        """
+        return min(2, device["max_input_channels"])
 
     def _pick_input_rate(
         self, sd, device: int, preferred: int, default_rate: float
@@ -748,19 +781,27 @@ class AudioWorker:
         same device does not ask it again, while a different device at that index is
         asked.
         """
-        name = sd.query_devices(device)["name"]
+        info = sd.query_devices(device)
+        name = info["name"]
         remembered = self._input_rates.get(device)
         if remembered is not None and remembered[0] == name:
             return remembered[1]
         try:
             sd.check_input_settings(
-                device=device, samplerate=preferred, channels=1, dtype="float32"
+                device=device, samplerate=preferred,
+                channels=self._input_channels(info), dtype="float32"
             )
             rate = preferred
         except sd.PortAudioError:
             rate = int(default_rate)
         self._input_rates[device] = (name, rate)
         return rate
+
+    def _warn_system_audio(self, source, error: Exception) -> None:
+        """Log a failed system-audio open, once per meeting."""
+        if not self._sys_audio_warned:
+            self._sys_audio_warned = True
+            logger.warning(f"System audio could not be recorded from {source}: {error}")
 
     def _forget_input_rate(self, device: Optional[int]) -> None:
         """Forget the device's rate after a failed open, so it is asked again."""
@@ -794,6 +835,12 @@ class AudioWorker:
             audio = audio / peak * 0.85  # Normalize to 85% of max
         return audio
 
+    def _loudest_rms(self, audio: np.ndarray) -> float:
+        """RMS of the loudest half second, so a few words in a long chunk count."""
+        window = self._sample_rate // 2
+        power = [np.mean(audio[i:i + window] ** 2) for i in range(0, len(audio), window)]
+        return float(np.sqrt(max(power)))
+
     def _transcribe_chunk(self, audio_data: np.ndarray, speaker: str = "You") -> bool:
         """Transcribe a single audio chunk with Gemma 4's audio encoder.
         Returns True if speech was detected and transcribed."""
@@ -801,10 +848,11 @@ class AudioWorker:
             return False  # Too short
 
         try:
-            # Check if audio has actual content (not silence)
-            rms = np.sqrt(np.mean(audio_data ** 2))
-            if rms < 0.003:  # Silence threshold
+            # Checked before normalizing, which would raise background noise to
+            # the level of speech
+            if self._loudest_rms(audio_data) < SILENCE_RMS_THRESHOLD:
                 return False
+            audio_data = self._normalize_audio(audio_data)
 
             # Convert float32 numpy array to WAV bytes for Gemma
             audio_int16 = (audio_data * 32767).astype(np.int16)

@@ -34,8 +34,9 @@ keyring>=25.0
 sentence-transformers==3.3.1
 easyocr==1.7.2
 
-# ── Windows: accessibility text ──
+# ── Windows: accessibility text, system audio ──
 uiautomation==2.0.18 ; sys_platform == "win32"
+comtypes==1.4.16 ; sys_platform == "win32"
 
 # ── macOS: window detection (Quartz) + accessibility text ──
 pyobjc-framework-Quartz>=10.0 ; sys_platform == "darwin"
