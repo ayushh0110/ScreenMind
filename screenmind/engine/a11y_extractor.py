@@ -16,6 +16,9 @@ from screenmind.platform_support import adapter as get_adapter
 
 logger = logging.getLogger("screenmind.engine.a11y_extractor")
 
+# More than fits on a screen. Editors give the whole file, however long
+MAX_CHARS = 20_000
+
 
 class A11yExtractor:
     """
@@ -45,10 +48,16 @@ class A11yExtractor:
         Returns:
             Tuple of (text_content, extraction_method)
             - text_content: All text from the window, structured by UI elements
-            - extraction_method: "a11y" if successful, "none" if failed
+            - extraction_method: "a11y" or "a11y-partial" if successful, "none" if failed
         """
         try:
-            return self._adapter.extract_a11y_text(hwnd)
+            text, method = self._adapter.extract_a11y_text(hwnd)
+            if text and len(text) > MAX_CHARS:
+                text = text[:MAX_CHARS]
+                # Without the last line: the sensitive data filter wouldn't
+                # recognize a card number that was cut in half
+                text = "\n".join(text.splitlines()[:-1]) or text
+            return text, method
         except Exception as e:
             logger.debug(f"Extraction failed: {e}")
             return None, "none"

@@ -63,6 +63,9 @@ dependencies = [
     "cryptography>=41.0,<50.0",
     "keyring>=23.0",
 
+    # Windows accessibility text (UI Automation)
+    "uiautomation>=2.0,<3.0; sys_platform == 'win32'",
+
     # macOS window detection (Quartz) + accessibility text (AXUIElement)
     "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
     "pyobjc-framework-ApplicationServices>=10.0; sys_platform == 'darwin'",
@@ -78,9 +81,6 @@ ai = [
 
 # MCP server for Claude Desktop / Cursor / VS Code
 mcp = ["mcp[cli]>=1.26.0,<2.0"]
-
-# Windows-only accessibility API
-windows = ["uiautomation>=2.0,<3.0"]
 
 # Development / Testing
 dev = [

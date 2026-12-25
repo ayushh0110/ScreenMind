@@ -17,7 +17,9 @@ from PIL import Image
 
 from screenmind.capture.screen import ScreenCapture
 from screenmind.capture.dedup import ScreenDeduplicator
-from screenmind.capture.window import get_active_window_title, get_active_app_name
+from screenmind.capture.window import (
+    get_active_app_name, get_active_window_handle, get_active_window_title,
+)
 from screenmind.config import settings
 from screenmind.engine.a11y_extractor import A11yExtractor
 from screenmind.engine.browsers import is_browser
@@ -49,6 +51,7 @@ class CaptureResult:
     image: Optional[Image.Image] = None
     activity_id: Optional[int] = None
     a11y_text: Optional[str] = None  # Pre-captured at screenshot time (correct window)
+    a11y_partial: bool = False  # The main content may be missing from a11y_text
     phash: Optional[object] = None  # imagehash.ImageHash for per-app cache comparison
     # Analysis bookkeeping (set by AnalysisWorker)
     backfill: bool = False         # Re-analysis of an earlier capture, not a live one
@@ -176,6 +179,7 @@ class CaptureWorker:
         self._last_check_time = time.monotonic()
         try:
             # Check privacy zones
+            hwnd = get_active_window_handle()
             app_name = get_active_app_name()
             if _is_blocked_app(app_name):
                 return
@@ -233,9 +237,7 @@ class CaptureWorker:
 
             # A11y extraction — MUST happen now while window is still focused
             # This fixes the wrong-window bug (analysis worker runs later)
-            a11y_text = None
-            if self._a11y.is_available:
-                a11y_text, _ = self._a11y.extract_text()
+            a11y_text, a11y_partial = self._read_text(hwnd)
 
             capture_result = CaptureResult(
                 filepath=filepath,
@@ -246,6 +248,7 @@ class CaptureWorker:
                 image=image,
                 activity_id=activity_id,
                 a11y_text=a11y_text,
+                a11y_partial=a11y_partial,
                 phash=self._dedup.last_computed_hash,
             )
 
@@ -304,8 +307,21 @@ class CaptureWorker:
         if self._audio_worker:
             self._audio_worker.set_suspended(enabled)
 
+    def _read_text(self, hwnd: Optional[int]) -> tuple[Optional[str], bool]:
+        """Text of the window that passed the blocked apps check, and whether
+        its main content may be missing."""
+        if not self._a11y.is_available:
+            return None, False
+        text, method = self._a11y.extract_text(hwnd)
+        # Linux can't look a window up by its handle and reads the one in front,
+        # which may be another one by now
+        if _is_blocked_app(get_active_app_name()):
+            return None, False
+        return text, method == "a11y-partial"
+
     async def _do_bookmark_capture(self):
         """Perform an immediate bookmarked capture."""
+        hwnd = get_active_window_handle()
         window_title = get_active_window_title()
         app_name = get_active_app_name()
 
@@ -338,9 +354,7 @@ class CaptureWorker:
             activity_id = self._db.insert_activity(entry)
 
         # A11y extraction at capture time (correct window)
-        a11y_text = None
-        if self._a11y.is_available:
-            a11y_text, _ = self._a11y.extract_text()
+        a11y_text, a11y_partial = self._read_text(hwnd)
 
         # Compute pHash for bookmark captures (dedup doesn't run for bookmarks)
         import imagehash
@@ -355,6 +369,7 @@ class CaptureWorker:
             image=image,
             activity_id=activity_id,
             a11y_text=a11y_text,
+            a11y_partial=a11y_partial,
             phash=bookmark_phash,
         )
 
