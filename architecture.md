@@ -255,12 +255,14 @@ Meeting Detection (CaptureWorker, every 5s — even when capture is paused,
   On Stop:
       │
       ▼
-  Map-Reduce Summarization:
-      Short (≤4000 chars): single Gemma call → structured summary
-      Long (>4000 chars):  split into ~3000 char chunks
-                           → summarize each chunk
+  Summary (engine/meeting_summary.py, thinking off):
+      Fits in one request: single Gemma call → structured summary
+      Longer:              split into ~3000 char parts
+                           → summarize each part (≤80 words)
+                           → still too long? merge neighbours in groups until it fits
                            → combine into the final summary
                            (TOPICS / PROBLEMS / SOLUTIONS / ACTION ITEMS)
+      Parts that failed or replies that were cut off are named in a closing note
 ```
 
 Browser-tab patterns are anchored to how each service titles its own tab, so a video or search *about* Zoom or Teams doesn't start a recording. Each pattern applies only while its keyword is in `meeting_apps`.

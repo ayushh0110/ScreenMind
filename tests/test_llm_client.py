@@ -6,7 +6,7 @@ import httpx
 
 from screenmind.engine.llm_client import (
     InferenceCancelled, cancel_current_inference, is_inference_active,
-    chat, chat_with_images, transcribe_audio, generate, is_available,
+    chat, chat_reply, chat_with_images, transcribe_audio, generate, is_available,
     get_server_status, user_priority,
 )
 from screenmind.engine import llm_client as _llm_mod
@@ -265,6 +265,26 @@ class TestChat:
 
         assert post.call_count == 3
         assert all(c[1]["json"]["cache_prompt"] is True for c in post.call_args_list)
+
+    @pytest.mark.parametrize("thinking", [True, False])
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_thinking_is_turned_off_per_request(self, mock_client_cls, thinking):
+        """Left alone, requests keep the server's own default."""
+        mock_client_cls.return_value.post.return_value.json.return_value = {
+            "choices": [{"message": {"content": "ok"}}]}
+
+        chat_reply([{"role": "user", "content": "hi"}], thinking=thinking)
+
+        payload = mock_client_cls.return_value.post.call_args[1]["json"]
+        assert payload.get("chat_template_kwargs") == (None if thinking else {"enable_thinking": False})
+
+    @pytest.mark.parametrize("reason, cut_off", [("stop", False), ("length", True), (None, False)])
+    @patch("screenmind.engine.llm_client.httpx.Client")
+    def test_reply_says_when_it_was_cut_off(self, mock_client_cls, reason, cut_off):
+        mock_client_cls.return_value.post.return_value.json.return_value = {
+            "choices": [{"message": {"content": "ok"}, "finish_reason": reason}]}
+
+        assert chat_reply([{"role": "user", "content": "hi"}]) == ("ok", cut_off)
 
     @patch("screenmind.engine.llm_client.httpx.Client")
     def test_chat_raises_on_http_error(self, mock_client_cls):

@@ -30,9 +30,13 @@ async function renderMeetings(el) {
   bindDateNav($('#mtg-date'), $('#mtg-prev'), $('#mtg-next'), d => { meetingsDate = d; loadMeetings(); });
   meetingsDate = $('#mtg-date').value;
   loadMeetings();
-  // Refresh status every 10s
+  // Refresh status, and summaries still being written, every 10s
   if (window._mtgRefresh) clearInterval(window._mtgRefresh);
-  window._mtgRefresh = setInterval(() => { if (currentView === 'meetings') loadMeetingStatus(); }, 10000);
+  window._mtgRefresh = setInterval(() => {
+    if (currentView !== 'meetings') return;
+    loadMeetingStatus();
+    showFinishedSummaries();
+  }, 10000);
   loadMeetingStatus();
 
   // Transcription quality hint — removed (Gemma handles all transcription now)
@@ -142,30 +146,27 @@ function toggleMtgMenu(menuId, btn) {
 
 async function reanalyzeMeeting(id) {
   document.querySelectorAll('.card-menu.open').forEach(m => m.classList.remove('open'));
-  const sumEl = document.getElementById(`mtg-summary-${id}`);
-  if (sumEl) sumEl.textContent = '⏳ Re-generating summary...';
   try {
-    await apiPost(`/api/meetings/${id}/reanalyze`);
-    showToast('Re-analyzing meeting — this takes ~15s...', 'info');
-    // Poll every 5s until summary changes (Gemma takes 10-20s)
-    let attempts = 0;
-    const poll = setInterval(async () => {
-      attempts++;
-      try {
-        const m = await api(`/api/meetings/${id}`);
-        const s = m.summary || '';
-        if (!s.includes('Re-generating') && !s.includes('interrupted') && s.length > 10) {
-          clearInterval(poll);
-          if (sumEl) sumEl.textContent = s;
-          showToast('Summary generated!', 'success');
-          loadMeetings(); // Full refresh to update card
-        } else if (attempts >= 6) {
-          clearInterval(poll);
-          loadMeetings(); // Show whatever we got
-        }
-      } catch { if (attempts >= 6) clearInterval(poll); }
-    }, 5000);
+    const result = await apiPost(`/api/meetings/${id}/reanalyze`);
+    if (result.status === 'skipped') { showToast(result.reason, 'warning'); return; }
+    const sumEl = document.getElementById(`mtg-summary-${id}`);
+    if (sumEl) sumEl.textContent = '⏳ Re-generating summary...';
+    showToast('Re-analyzing meeting — a long one takes a few minutes...', 'info');
   } catch (err) { showToast('Re-analyze failed: ' + err.message, 'warning'); }
+}
+
+// Reload the list once a summary shown as "⏳ ..." is ready, however long it
+// took. Called every 10s while the page is open.
+async function showFinishedSummaries() {
+  for (const el of document.querySelectorAll('.meeting-summary')) {
+    if (!el.textContent.startsWith('⏳')) continue;
+    const m = await api(`/api/meetings/${el.id.replace('mtg-summary-', '')}`).catch(() => null);
+    if (!m || !m.summary || m.summary.startsWith('⏳')) continue;
+    if (m.summary.startsWith('❌')) showToast('Summary failed', 'warning');
+    else showToast('Summary generated!', 'success');
+    loadMeetings();
+    return;
+  }
 }
 
 function copyMeetingTranscript(id) {

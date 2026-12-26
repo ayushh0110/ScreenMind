@@ -20,6 +20,7 @@ import numpy as np
 
 from screenmind.config import settings
 from screenmind.engine.browsers import browser_label, is_browser
+from screenmind.engine.meeting_summary import summarize_meeting
 from screenmind.storage.database import Database
 
 logger = logging.getLogger("screenmind.workers.audio_worker")
@@ -772,120 +773,14 @@ class AudioWorker:
             return False
 
     def _generate_summary(self, meeting_id: int, transcript: str):
-        """Generate a structured meeting summary using Gemma.
-        Uses map-reduce for long transcripts: chunk → summarize each → combine.
-        """
+        """Summarize the transcript and store the summary, or why it failed."""
         try:
-            from screenmind.engine import llm_client
-
-            FINAL_PROMPT_TEMPLATE = """You are a meeting notes assistant. Summarize this meeting content into structured sections.
-Be concise and actionable. Extract the key information.
-
-{content}
-
-Generate a structured summary with these exact sections:
-
-TOPICS DISCUSSED:
-- topic 1
-- topic 2
-
-PROBLEMS RAISED:
-- problem (if any)
-
-SOLUTIONS PROPOSED:
-- solution (if any)
-
-ACTION ITEMS:
-- [Speaker] specific action item
-
-If a section has no content, write "None discussed."
-"""
-
-            if len(transcript) <= 4000:
-                # Short transcript — single call
-                prompt = FINAL_PROMPT_TEMPLATE.format(content=f"Meeting transcript:\n{transcript}")
-                summary = llm_client.generate(prompt=prompt, temperature=0.3, max_tokens=2048)
-                note = ""
-            else:
-                # Long transcript — map-reduce
-                # Step 1: chunk transcript into ~3000 char segments
-                chunk_size = 3000
-                chunks = []
-                for i in range(0, len(transcript), chunk_size):
-                    chunks.append(transcript[i:i + chunk_size])
-
-                logger.info(f"Long transcript ({len(transcript)} chars) — "
-                      f"map-reduce with {len(chunks)} chunks")
-
-                # Step 2: summarize each chunk; parts with no text are left out
-                chunk_summaries = []
-                for idx, chunk in enumerate(chunks):
-                    chunk_prompt = (
-                        f"Summarize this portion ({idx + 1}/{len(chunks)}) of a meeting transcript. "
-                        f"Extract key topics, decisions, and action items. Be concise.\n\n"
-                        f"Transcript segment:\n{chunk}"
-                    )
-                    try:
-                        chunk_summary = llm_client.generate(
-                            prompt=chunk_prompt, temperature=0.3, max_tokens=2048,
-                        )
-                    except Exception as e:
-                        logger.warning(f"Chunk {idx + 1} summary failed: {e}")
-                        continue
-                    if chunk_summary and chunk_summary.strip():
-                        chunk_summaries.append(
-                            (idx + 1, f"--- Part {idx + 1} ---\n{chunk_summary.strip()}")
-                        )
-                        logger.info(f"Chunk {idx + 1}/{len(chunks)} summarized")
-                    else:
-                        logger.warning(f"Chunk {idx + 1}/{len(chunks)} summary was empty")
-
-                total = len(chunks)
-                missing = total - len(chunk_summaries)
-                if not chunk_summaries:
-                    logger.warning(f"No summary text for any of the {total} chunks")
-                    self._db.update_meeting_summary(
-                        meeting_id, "❌ Summary failed: no part of the meeting could be summarized"
-                    )
-                    return
-
-                # Step 3: combine whole parts, in order, up to 4000 chars (always the first part)
-                combined = chunk_summaries[0][1]
-                covered = total
-                for part_number, part_text in chunk_summaries[1:]:
-                    if len(combined) + 2 + len(part_text) > 4000:
-                        covered = part_number - 1
-                        logger.warning(f"Chunk summaries exceed 4000 chars; "
-                                       f"combining chunks 1-{covered} of {total}")
-                        break
-                    combined += "\n\n" + part_text
-                prompt = FINAL_PROMPT_TEMPLATE.format(
-                    content=f"Combined meeting summaries:\n{combined}"
-                )
-                summary = llm_client.generate(prompt=prompt, temperature=0.3, max_tokens=2048)
-
-                facts = []
-                if covered < total:
-                    facts.append(f"covers only the first {covered} of {total} parts "
-                                 "of this meeting")
-                if missing:
-                    facts.append(f"is missing {missing} of {total} parts "
-                                 "that could not be summarized")
-                note = f"\n\nNote: this summary {' and '.join(facts)}." if facts else ""
-
-            if summary and summary.strip():
-                self._db.update_meeting_summary(meeting_id, summary.strip() + note)
-                logger.info(f"Meeting summary generated ({len(summary)} chars)")
-            else:
-                logger.warning("Empty summary from Gemma")
-                self._db.update_meeting_summary(
-                    meeting_id, "❌ Summary failed: the model returned an empty summary"
-                )
+            summary = summarize_meeting(transcript)
+            logger.info(f"Meeting summary generated ({len(summary)} chars)")
         except Exception as e:
             logger.error(f"Summary generation failed: {e}")
-            self._db.update_meeting_summary(
-                meeting_id, f"❌ Summary failed: {str(e)[:100]}"
-            )
+            summary = f"❌ Summary failed: {str(e)[:100]}"
+        self._db.update_meeting_summary(meeting_id, summary)
 
     def force_stop(self):
         """Force-stop current meeting recording (e.g., on shutdown)."""

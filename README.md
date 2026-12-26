@@ -635,6 +635,7 @@ ScreenMind/
 │   │   ├── a11y_extractor.py     # Accessibility text extraction
 │   │   ├── agent_runner.py       # Agent scheduling & execution
 │   │   ├── voice_memo.py         # Voice memo transcription + storage
+│   │   ├── meeting_summary.py    # Meeting summaries of any length
 │   │   └── browsers.py           # Browser identification per platform
 │   │
 │   ├── workers/                  # Background processing
