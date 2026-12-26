@@ -14,7 +14,7 @@ import logging
 import threading
 import time
 from contextlib import contextmanager
-from typing import Optional, List
+from typing import List, NamedTuple, Optional
 
 import httpx
 
@@ -122,6 +122,11 @@ def _base_url() -> str:
     return settings.llama_server_host.rstrip("/")
 
 
+class Reply(NamedTuple):
+    text: Optional[str]
+    cut_off: bool  # stopped at max_tokens, so the text may be incomplete
+
+
 def chat(
     messages: list,
     temperature: float = 0.1,
@@ -129,6 +134,20 @@ def chat(
     timeout: float = INFERENCE_TIMEOUT,
     cancellable: bool = False,
 ) -> str:
+    """Send a chat completion request and return the response text.
+    See chat_reply() for the arguments."""
+    return chat_reply(messages, temperature=temperature, max_tokens=max_tokens,
+                      timeout=timeout, cancellable=cancellable).text
+
+
+def chat_reply(
+    messages: list,
+    temperature: float = 0.1,
+    max_tokens: int = 1024,
+    timeout: float = INFERENCE_TIMEOUT,
+    cancellable: bool = False,
+    thinking: bool = True,
+) -> Reply:
     """
     Send a chat completion request to llama-server.
 
@@ -144,7 +163,11 @@ def chat(
     while user_priority() is held, and raises InferenceCancelled if
     cancel_current_inference() aborts it or the app is shutting down.
 
-    Returns the assistant's response text.
+    thinking: False makes the model answer straight away. Thinking counts
+    towards max_tokens, and can use all of it before the answer starts. The
+    setting applies to this request only.
+
+    Returns the assistant's response text and whether it was cut off.
     """
     url = f"{_base_url()}/v1/chat/completions"
     payload = {
@@ -155,9 +178,11 @@ def chat(
         # analysis instructions) instead of re-processing it every request.
         # Recent llama-server builds default to this; older or external
         # servers may not. This is the only HTTP path to llama-server —
-        # generate(), chat_with_images() and transcribe_audio() all call chat().
+        # chat(), generate(), chat_with_images() and transcribe_audio() all use it.
         "cache_prompt": True,
     }
+    if not thinking:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     # Create a dedicated client for this request so it can be closed independently
     client = httpx.Client(timeout=timeout)
@@ -180,7 +205,8 @@ def chat(
         response = client.post(url, json=payload)
         response.raise_for_status()
         data = response.json()
-        return data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        return Reply(choice["message"]["content"], choice.get("finish_reason") == "length")
     except Exception as e:
         with _state:
             was_cancelled = client in _cancelled

@@ -20,6 +20,7 @@ import numpy as np
 
 from screenmind.config import settings
 from screenmind.engine.browsers import browser_label, is_browser
+from screenmind.engine.meeting_summary import summarize_meeting
 from screenmind.storage.database import Database
 
 logger = logging.getLogger("screenmind.workers.audio_worker")
@@ -772,86 +773,14 @@ class AudioWorker:
             return False
 
     def _generate_summary(self, meeting_id: int, transcript: str):
-        """Generate a structured meeting summary using Gemma.
-        Uses map-reduce for long transcripts: chunk → summarize each → combine.
-        """
+        """Summarize the transcript and store the summary, or why it failed."""
         try:
-            from screenmind.engine import llm_client
-
-            FINAL_PROMPT_TEMPLATE = """You are a meeting notes assistant. Summarize this meeting content into structured sections.
-Be concise and actionable. Extract the key information.
-
-{content}
-
-Generate a structured summary with these exact sections:
-
-TOPICS DISCUSSED:
-- topic 1
-- topic 2
-
-PROBLEMS RAISED:
-- problem (if any)
-
-SOLUTIONS PROPOSED:
-- solution (if any)
-
-ACTION ITEMS:
-- [Speaker] specific action item
-
-If a section has no content, write "None discussed."
-"""
-
-            if len(transcript) <= 4000:
-                # Short transcript — single call
-                prompt = FINAL_PROMPT_TEMPLATE.format(content=f"Meeting transcript:\n{transcript}")
-                summary = llm_client.generate(prompt=prompt, temperature=0.3, max_tokens=1024)
-            else:
-                # Long transcript — map-reduce
-                # Step 1: chunk transcript into ~3000 char segments
-                chunk_size = 3000
-                chunks = []
-                for i in range(0, len(transcript), chunk_size):
-                    chunks.append(transcript[i:i + chunk_size])
-
-                logger.info(f"Long transcript ({len(transcript)} chars) — "
-                      f"map-reduce with {len(chunks)} chunks")
-
-                # Step 2: summarize each chunk
-                chunk_summaries = []
-                for idx, chunk in enumerate(chunks):
-                    chunk_prompt = (
-                        f"Summarize this portion ({idx + 1}/{len(chunks)}) of a meeting transcript. "
-                        f"Extract key topics, decisions, and action items. Be concise.\n\n"
-                        f"Transcript segment:\n{chunk}"
-                    )
-                    try:
-                        chunk_summary = llm_client.generate(
-                            prompt=chunk_prompt, temperature=0.3, max_tokens=512,
-                        )
-                        if chunk_summary and chunk_summary.strip():
-                            chunk_summaries.append(f"--- Part {idx + 1} ---\n{chunk_summary.strip()}")
-                            logger.info(f"Chunk {idx + 1}/{len(chunks)} summarized")
-                    except Exception as e:
-                        logger.warning(f"Chunk {idx + 1} summary failed: {e}")
-                        chunk_summaries.append(f"--- Part {idx + 1} ---\n(Summary failed)")
-
-                # Step 3: combine chunk summaries into final structured summary
-                combined = "\n\n".join(chunk_summaries)
-                prompt = FINAL_PROMPT_TEMPLATE.format(
-                    content=f"Combined meeting summaries:\n{combined[:4000]}"
-                )
-                summary = llm_client.generate(prompt=prompt, temperature=0.3, max_tokens=1024)
-
-            if summary and summary.strip():
-                self._db.update_meeting_summary(meeting_id, summary.strip())
-                logger.info(f"Meeting summary generated ({len(summary)} chars)")
-            else:
-                logger.warning("Empty summary from Gemma")
+            summary = summarize_meeting(transcript)
+            logger.info(f"Meeting summary generated ({len(summary)} chars)")
         except Exception as e:
             logger.error(f"Summary generation failed: {e}")
-            self._db.update_meeting_summary(
-                meeting_id, f"❌ Summary failed: {str(e)[:100]}"
-            )
+            summary = f"❌ Summary failed: {str(e)[:100]}"
+        self._db.update_meeting_summary(meeting_id, summary)
 
     def force_stop(self):
         """Force-stop current meeting recording (e.g., on shutdown)."""
